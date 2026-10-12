@@ -57,12 +57,23 @@ export class Setting {
 	setDesc() { return this; }
 	addToggle() { return this; }
 	addText() { return this; }
+	addTextArea() { return this; }
 	addDropdown() { return this; }
 	addButton() { return this; }
 	addExtraButton() { return this; }
 	addSlider() { return this; }
 	setHeading() { return this; }
 	setClass() { return this; }
+}
+export class TextComponent {
+	setValue() { return this; }
+	setPlaceholder() { return this; }
+	onChange() { return this; }
+}
+export class TextAreaComponent {
+	setValue() { return this; }
+	setPlaceholder() { return this; }
+	onChange() { return this; }
 }
 export class DropdownComponent {
 	addOptions() { return this; }
@@ -79,4 +90,11 @@ export class MarkdownRenderer {
 export function setIcon(_el: any, _icon: string) {}
 export function normalizePath(p: string): string {
 	return p;
+}
+export function getAllTags(_cache: any): Record<string, number> {
+	return {};
+}
+// 出网一律炸掉：与测试里 fetch 拦截同策略，避免无头跑测试时真打有道/DashScope
+export function requestUrl(_req: any): Promise<any> {
+	return Promise.reject(new Error('requestUrl blocked in headless test'));
 }

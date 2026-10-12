@@ -1,6 +1,7 @@
 import { App, PluginSettingTab, Setting, DropdownComponent, Notice } from 'obsidian';
 import type FleurAnnotationPlugin from './main';
 import { getFleurDictBridge } from './dict-bridge';
+import { webSearchMode } from './ai-service';
 import { WordbookManagerModal } from './wordbook-manager-modal';
 import {
   PROMPT_PRESETS,
@@ -87,7 +88,9 @@ export const DEFAULT_SETTINGS: FleurSettings = {
   apiKey: '',
   secretStorageMode: 'system',
   baseUrl: 'https://api.deepseek.com/v1',
-  model: 'deepseek-chat',
+  // deepseek-chat / deepseek-reasoner 两个旧名官方已于 2026-07-24 停用（请求会命中
+  // Model Not Exist），现行正式模型名是 deepseek-flash（V4.1 Flash）
+  model: 'deepseek-flash',
   aiWebSearch: false,
   highlightColor: '#FFD43B',
   underlineStyle: 'solid',
@@ -129,7 +132,7 @@ export class FleurSettingTab extends PluginSettingTab {
 
     // 预置提供商：均为 OpenAI 兼容接口，与 fleur-epub / fleurdict 的同名条目保持一致
     const PROVIDER_DEFAULTS: Record<string, { baseUrl: string; model: string }> = {
-      deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+      deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' },
       openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-3.5-turbo' },
       zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4' },
       moonshot: { baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
@@ -137,6 +140,9 @@ export class FleurSettingTab extends PluginSettingTab {
       // 北京/新加坡/美国/香港各区只是域名不同，路径都以 /compatible-mode/v1 结尾，
       // 用国际站密钥时把域名改成 dashscope-intl 即可。
       qwen: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+      // 百炼端点下挂着第三方模型：模型名用百炼侧的 ID，联网搜索吃的是百炼的 enable_search，
+      // 所以选 DeepSeek 也能联网（DeepSeek 官方端点做不到，见 ai-service.ts 的 webSearchMode）。
+      'dashscope-deepseek': { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'deepseek-v4-flash' },
     };
 
     new Setting(containerEl)
@@ -147,7 +153,8 @@ export class FleurSettingTab extends PluginSettingTab {
         .addOption('openai', 'OpenAI')
         .addOption('zhipu', '智谱 AI')
         .addOption('moonshot', 'Moonshot')
-        .addOption('qwen', '阿里 · 千问（通义千问 / 百炼）')
+        .addOption('qwen', '通义千问（阿里云 API）')
+        .addOption('dashscope-deepseek', 'DeepSeek（走阿里云 API，支持联网搜索）')
         .setValue(this.plugin.settings.aiProvider)
         .onChange(async (value) => {
           this.plugin.settings.aiProvider = value;
@@ -233,25 +240,22 @@ export class FleurSettingTab extends PluginSettingTab {
       .setName('模型')
       .setDesc('使用的 AI 模型')
       .addText(text => text
-        .setPlaceholder('deepseek-chat')
+        .setPlaceholder('deepseek-flash')
         .setValue(this.plugin.settings.model)
         .onChange(async (value) => {
           this.plugin.settings.model = value;
           await this.plugin.saveSettings();
         }));
 
-    // 联网搜索：enable_search 是百炼（DashScope）的私有字段，DeepSeek / OpenAI 收到未知字段会直接 400，
-    // 所以这一项只在提供商是千问、或 Base URL 指向 dashscope 时出现，发送前还会再判一次。
-    const isDashScope = this.plugin.settings.aiProvider === 'qwen'
-      || (this.plugin.settings.baseUrl ?? '').includes('dashscope');
+    // 联网搜索：只有部分端点支持且各家字段不同（发错字段直接 400），所以「这一项出不出现」
+    // 与「实际发什么」共用 ai-service 里的同一套判据 webSearchMode，两处不会走偏。
+    const searchMode = webSearchMode(this.plugin.settings.aiProvider, this.plugin.settings.baseUrl ?? '');
 
-    if (isDashScope) {
+    if (searchMode !== 'none') {
       new Setting(containerEl)
         .setName('联网搜索')
         .setDesc(
-          '模型自带的训练知识有截止日期（千问目前最新权重停在 2026 年年中），问时政、近期事件等时效内容时建议开启：'
-          + '请求会先联网检索再生成，用 turbo 策略（默认档，成本最低）。'
-          + '计费 = 模型原本的 token 费 + 每次调用一笔搜索调用费，且侧边栏「AI 生成批注」和正文「询问 AI」都会走检索，按成本需要权衡。',
+          '回答前先联网检索再生成，问时政、近期事件等有时效性的内容时开启。搜索按次额外计费。',
         )
         .addToggle(toggle => toggle
           .setValue(this.plugin.settings.aiWebSearch ?? false)

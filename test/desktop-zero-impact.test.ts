@@ -25,6 +25,8 @@ setGlobal('HTMLElement', dom.window.HTMLElement);
 setGlobal('Element', dom.window.Element);
 setGlobal('Node', dom.window.Node);
 setGlobal('MutationObserver', dom.window.MutationObserver);
+// lucideIcon 走 DOMParser + importNode 构建 SVG（1.3.10 起不再用 innerHTML）
+setGlobal('DOMParser', dom.window.DOMParser);
 setGlobal('requestAnimationFrame', dom.window.requestAnimationFrame.bind(dom.window));
 setGlobal('getComputedStyle', dom.window.getComputedStyle.bind(dom.window));
 // 阻断意外网络访问（AI 流式请求绝不许在测试中出网）
@@ -418,7 +420,12 @@ console.log('\n═══ 测试 6：styles.css 移动端块作用域 ═══')
 	const css = fs.readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
 	const mobileIdx = css.indexOf('移动端适配');
 	assert(mobileIdx > 0, '找到移动端适配 CSS 块');
-	const block = css.slice(mobileIdx);
+	// 作用域核查只该管移动端适配块本身：块结束标记之后是查词窗/生词本/选区菜单/阅读助手
+	// 这些跨端样式，由插件自有类名前缀限定，不该要求 .is-mobile 前缀。
+	// 结束标记一旦被删掉，退回「扫到文件末尾」——宁可误报也不悄悄放宽约束。
+	const endIdx = css.indexOf('移动端适配块结束', mobileIdx);
+	assert(endIdx > mobileIdx, '找到移动端适配块结束标记（缺失=按全文件扫描，会误报跨端样式）');
+	const block = endIdx > mobileIdx ? css.slice(mobileIdx, endIdx) : css.slice(mobileIdx);
 	const lines = block.split('\n');
 	const offenders: string[] = [];
 	let depth = 0;

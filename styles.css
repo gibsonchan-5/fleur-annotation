@@ -1263,6 +1263,10 @@ body.is-mobile .fleur-annotation-bubble {
   padding: 4px 2px;
 }
 
+/* ══ 移动端适配块结束（test/desktop-zero-impact 用这行界定作用域核查范围）══
+   以下各块为跨端/桌面样式（查词窗、生词本、自绘选区菜单、阅读助手精修），
+   由插件自有 DOM 类名前缀限定，不需要 .is-mobile 作用域。 */
+
 /* ── 内置独立查词弹窗（FleurDict 不在场时的降级路径；移植自 fleur-pdf）──────
    交互与观感对齐 FleurDict 查词窗：整窗拖拽、右下角缩放、位置/尺寸记忆、
    音标列（英/美 badge + IPA + 发音）、词性分组编号释义、AI 详解 + 生词本。

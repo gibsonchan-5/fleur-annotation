@@ -90,12 +90,190 @@ export function findNthIndex(haystack: string, needle: string, nth = 1, from = 0
  * 只包裹标记内的文本段，例如：
  *   一些…资金**。  →  ==一些…资金==**。
  * 配合外侧已有的 ** 开标记，最终渲染为加粗内高亮：**==…==**。
+ *
+ * 2026-10-12 修订：调用方必须先用 snapWrapRegion 把包裹区域吸附到标记跨度之外，
+ * 否则本函数的"标记留在包裹外"会把两个 == 定界符拆进不同的加粗跨度（**==“**…**”**==**），
+ * 那种形态下 == 会被 strong 分词器当正文吞掉，阅读模式渲染成字面等号。
  */
 export function wrapSegmented(origMatched: string, wrapOne: (seg: string) => string): string {
   // == / <u> 不能跨段落/行，先按行拆分
   const sep = origMatched.includes('\n\n') ? '\n\n' : origMatched.includes('\n') ? '\n' : '';
   const parts = sep ? origMatched.split(/\n\n+|\n+/) : [origMatched];
   return parts.map(p => wrapInlineBalanced(p, wrapOne)).join(sep);
+}
+
+/**
+ * 行内标记跨度（**…** / ~~…~~），按内核 strong/deletion 的配对规则：
+ * 开标记与向后找到的第一个「其后不接第三个标记字符」的闭标记成对，内容需含非空白字符。
+ * 位置为传入字符串（行文本）内的偏移。
+ */
+function inlineMarkerSpans(line: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  for (const marker of ['**', '~~']) {
+    const len = marker.length;
+    let i = 0;
+    while (i < line.length) {
+      const open = line.indexOf(marker, i);
+      if (open === -1) break;
+      let close = line.indexOf(marker, open + len);
+      while (close !== -1 && line.charAt(close + len) === marker.charAt(0)) close = line.indexOf(marker, close + len);
+      if (close === -1) break;
+      if (line.slice(open + len, close).trim()) spans.push([open, close + len]);
+      i = close + len;
+    }
+  }
+  return spans.sort((a, b) => a[0] - b[0]);
+}
+
+/**
+ * 包裹落点吸附：区域起止若落在 ** / ~~ 跨度内部，== 定界符会被 strong 分词器当作
+ * 加粗正文吞掉（**==X** 解析为 <strong>==X</strong>），阅读模式里表现为「高亮变成等号」。
+ * 这里把边界外扩到所属跨度的外侧——只外扩标记字符、不含可见字符时才动，
+ * 扩出去会改变选区文字（如 **abcd** 里只选 bc）时保持原落点，交给 wrapSegmented。
+ */
+export function snapWrapRegion(content: string, start: number, end: number): [number, number] {
+  if (start >= end) return [start, end];
+  const lineStart = content.lastIndexOf('\n', start - 1) + 1;
+  let lineEnd = content.indexOf('\n', end);
+  if (lineEnd === -1) lineEnd = content.length;
+  const line = content.slice(lineStart, lineEnd);
+  const spans = inlineMarkerSpans(line);
+  // 严格落在某个跨度内部（边界上算外侧）
+  const spanAt = (pos: number): [number, number] | null => {
+    const p = pos - lineStart;
+    for (let k = spans.length - 1; k >= 0; k--) {
+      if (p > spans[k][0] && p < spans[k][1]) return spans[k];
+    }
+    return null;
+  };
+  const sSpan = spanAt(start);
+  const eSpan = spanAt(end);
+  if (sSpan === eSpan) return [start, end]; // 同在跨度外或同一跨度内：两个 == 不会被切断
+  const ns = sSpan ? lineStart + sSpan[0] : start;
+  const ne = eSpan ? lineStart + eSpan[1] : end;
+  const markersOnly = (s: string) => s.length === 0 || /^[*~`]+$/.test(s);
+  if (!markersOnly(content.slice(ns, start)) || !markersOnly(content.slice(end, ne))) return [start, end];
+  return [ns, ne];
+}
+
+/** 在 [start,end) 上落包裹：先吸附落点，再交给 wrapFn 生成标记 */
+export function wrapRange(
+  content: string,
+  start: number,
+  end: number,
+  wrapFn: (matched: string) => string
+): string {
+  const [s, e] = snapWrapRegion(content, start, end);
+  return content.substring(0, s) + wrapFn(content.substring(s, e)) + content.substring(e);
+}
+
+/** 不可见字符与空白（匹配时一律忽略） */
+const INVISIBLE_OR_WS = /[\s\u00A0\u200B\u200C\u200D\uFEFF\u2028\u2029\u0085]/;
+
+/**
+ * 纯文本视图：跳过 ** / ~~ / ` / == 标记字符，返回可见文本与「视图下标 -> 原下标」映射。
+ * 创建端用它定位选区，删除端用它把标注文本映射回带标记的原文区域，两端口径一致。
+ */
+export function buildPlainView(content: string): { text: string; plainToOrig: number[] } {
+  const skip = new Set<number>();
+  for (const marker of ['**', '~~']) {
+    const len = marker.length;
+    let i = 0;
+    while (i < content.length) {
+      const open = content.indexOf(marker, i);
+      if (open === -1) break;
+      let close = content.indexOf(marker, open + len);
+      while (close !== -1 && content.charAt(close + len) === marker.charAt(0)) close = content.indexOf(marker, close + len);
+      if (close === -1) break;
+      // 与创建端一致：跨空行的配对不算
+      if (!content.slice(open + len, close).includes('\n\n')) {
+        for (let k = 0; k < len; k++) {
+          skip.add(open + k);
+          skip.add(close + k);
+        }
+      }
+      i = close + len;
+    }
+  }
+  for (let i = 0; i < content.length; i++) {
+    if (content.charAt(i) === '`') skip.add(i);
+  }
+  // == 定界符：不重叠扫描，整对跳过
+  for (let i = 0; i + 1 < content.length; i++) {
+    if (content.charAt(i) === '=' && content.charAt(i + 1) === '=') { skip.add(i); skip.add(i + 1); i++; }
+  }
+  let text = '';
+  const plainToOrig: number[] = [];
+  for (let i = 0; i < content.length; i++) {
+    if (skip.has(i)) continue;
+    text += content.charAt(i);
+    plainToOrig.push(i);
+  }
+  return { text, plainToOrig };
+}
+
+/** 统计不重叠的 == 定界符个数 */
+function countEqRuns(s: string): number {
+  let n = 0;
+  for (let i = 0; i + 1 < s.length; i++) {
+    if (s.charAt(i) === '=' && s.charAt(i + 1) === '=') { n++; i++; }
+  }
+  return n;
+}
+
+/**
+ * 解包高亮：把标注文本映射回原文区域（区域里可能夹着 **“** 这类被留下的标记、
+ * 甚至被拆成多对 ==段==），吃掉区域内成对的 == 定界符，还原原始文本。
+ * 与创建端同源：创建端怎么写，这里就怎么还原，不再依赖「连续 ==段== 窗口拼接相等」。
+ * 返回 null 表示本函数无法安全处理（文本没找到 / 定界符不配对，宁可不动也不留半截标记）。
+ */
+export function unwrapSegmentedHighlight(
+  content: string,
+  annotationText: string,
+  occurrence = 0
+): string | null {
+  const bareOf = (s: string) => {
+    let out = '';
+    for (const ch of s) if (!INVISIBLE_OR_WS.test(ch)) out += ch;
+    return out;
+  };
+  const target = bareOf(annotationText);
+  if (!target) return null;
+
+  const view = buildPlainView(content);
+  const bareIdx: number[] = []; // 去空白后的视图下标 -> 视图下标
+  for (let j = 0; j < view.text.length; j++) {
+    if (!INVISIBLE_OR_WS.test(view.text.charAt(j))) bareIdx.push(j);
+  }
+  const bareText = bareIdx.map(j => view.text.charAt(j)).join('');
+
+  const at = findNthIndex(bareText, target, occurrence + 1);
+  if (at === -1) return null;
+  const firstPlain = bareIdx[at];
+  const lastPlain = bareIdx[at + target.length - 1];
+  if (firstPlain === undefined || lastPlain === undefined) return null;
+
+  let start = view.plainToOrig[firstPlain];
+  let end = view.plainToOrig[lastPlain] + 1;
+  // 定界符常被标记隔开（**”**== 里的闭合 == 躲在外侧 ** 之后），所以只在
+  // 「相邻两个保留字符之间的标记间隙」里继续吸收 ==，绝不吃掉别的可见字符
+  for (;;) {
+    const gapStart = firstPlain > 0 ? view.plainToOrig[firstPlain - 1] + 1 : 0;
+    const atLeft = content.slice(gapStart, start).lastIndexOf('==');
+    if (atLeft === -1) break;
+    start = gapStart + atLeft;
+  }
+  for (;;) {
+    const nextKept = lastPlain + 1 < view.plainToOrig.length ? view.plainToOrig[lastPlain + 1] : content.length;
+    const atRight = content.slice(end, nextKept).indexOf('==');
+    if (atRight === -1) break;
+    end = end + atRight + 2;
+  }
+
+  const region = content.slice(start, end);
+  const runs = countEqRuns(region);
+  if (runs === 0 || runs % 2 !== 0) return null; // 没标记可解 / 半截标记：交给上层如实提示
+  return content.slice(0, start) + region.replace(/==/g, '') + content.slice(end);
 }
 
 function wrapInlineBalanced(seg: string, wrapOne: (seg: string) => string): string {
@@ -156,7 +334,7 @@ export function findAndReplace(
   // 1. 先尝试精确匹配（原始文本）
   const exactIndex = findNthIndex(content, searchText, occurrence + 1);
   if (exactIndex !== -1) {
-    return content.substring(0, exactIndex) + wrapFn(searchText) + content.substring(exactIndex + searchText.length);
+    return wrapRange(content, exactIndex, exactIndex + searchText.length, wrapFn);
   }
 
   // 2. 清理不可见字符后精确匹配
@@ -165,7 +343,7 @@ export function findAndReplace(
 
   const cleanedIndex = findNthIndex(content, cleanedSearch, occurrence + 1);
   if (cleanedIndex !== -1) {
-    return content.substring(0, cleanedIndex) + wrapFn(cleanedSearch) + content.substring(cleanedIndex + cleanedSearch.length);
+    return wrapRange(content, cleanedIndex, cleanedIndex + cleanedSearch.length, wrapFn);
   }
 
   // 3. 在清理后的源文件中查找（建立精确的原始位置映射）
@@ -206,8 +384,7 @@ export function findAndReplace(
     }
     if (origEnd === -1) origEnd = content.length;
 
-    const origMatched = content.substring(origStart, origEnd);
-    return content.substring(0, origStart) + wrapFn(origMatched) + content.substring(origEnd);
+    return wrapRange(content, origStart, origEnd, wrapFn);
   }
 
   // 4. 正则模糊匹配（允许单词间有多个空格）
@@ -219,7 +396,7 @@ export function findAndReplace(
     let seen = 0;
     while ((match = regex.exec(content)) !== null) {
       if (seen === occurrence) {
-        return content.substring(0, match.index) + wrapFn(match[0]) + content.substring(match.index + match[0].length);
+        return wrapRange(content, match.index, match.index + match[0].length, wrapFn);
       }
       seen++;
       if (match[0].length === 0) regex.lastIndex++; // 防空匹配死循环
@@ -249,8 +426,7 @@ export function findAndReplace(
       : content.length - 1;
     const origEnd = lastOrig + 1;
 
-    const origMatched = content.substring(origStart, origEnd);
-    return content.substring(0, origStart) + wrapFn(origMatched) + content.substring(origEnd);
+    return wrapRange(content, origStart, origEnd, wrapFn);
   }
 
   // 6. 最终回退：忽略源文件中的简单 Markdown 内联标记（**、~~、`）
@@ -269,8 +445,7 @@ export function findAndReplace(
         const origStart = markdownStripped.strippedToOrig[strippedStart];
         const origEnd = markdownStripped.strippedToOrig[strippedEnd] + 1;
 
-        const origMatched = content.substring(origStart, origEnd);
-        return content.substring(0, origStart) + wrapFn(origMatched) + content.substring(origEnd);
+        return wrapRange(content, origStart, origEnd, wrapFn);
       }
     }
   }
@@ -296,7 +471,7 @@ export function findAndReplace(
     let match: RegExpExecArray | null;
     while ((match = regex.exec(content)) !== null) {
       if (seen === occurrence) {
-        return content.substring(0, match.index) + wrapFn(match[0]) + content.substring(match.index + match[0].length);
+        return wrapRange(content, match.index, match.index + match[0].length, wrapFn);
       }
       seen++;
       if (match[0].length === 0) regex.lastIndex++; // 防空匹配死循环

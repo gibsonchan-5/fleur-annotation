@@ -8,7 +8,7 @@ import { AIChatPanel } from './ai-chat-modal';
 import { getFleurDictBridge, isDictWord, type FleurDictBridge } from './dict-bridge';
 import { StandaloneDictPopup } from './standalone-dict';
 import { showSelectionMenu, lucideIcon, type SelectionMenuEntry } from './selection-menu';
-import { wrapSelection, appendToSelection, findAndReplace, findNthIndex, wrapSegmented, getBodyStartOffset, getReadingModeSelection, getReadingModeOccurrence, isInReadingMode, isInLivePreview, stripMarkdown, escapeRegex, normalizeText } from './editor';
+import { wrapSelection, appendToSelection, findAndReplace, findNthIndex, wrapSegmented, unwrapSegmentedHighlight, getBodyStartOffset, getReadingModeSelection, getReadingModeOccurrence, isInReadingMode, isInLivePreview, stripMarkdown, escapeRegex, normalizeText } from './editor';
 
 // ═══════════════════════════════════════════
 //  定位辅助：文本归一化 / 多级匹配 / 滚动容器
@@ -1094,16 +1094,22 @@ export class MarkdownPatcher {
       const wrappedMatches = content.slice(bodyStart).match(new RegExp(`==\\s*${escapeRegex(selection.trim())}\\s*==`, 'g'));
       const alreadyWrapped = !!wrappedMatches && wrappedMatches.length > occurrence;
       if (alreadyWrapped) {
-
-        await this.plugin.store.addAnnotation(file.path, {
-          id: this.plugin.generateId(),
-          type: 'highlight',
-          text: selection,
-          color: '#FFC107',
-          line: this.computeLine(content, selection, editor, occurrence),
-          occurrence,
-          createdAt: Date.now(),
-        });
+        // 已有同文本的高亮记录时不再新增一条：否则侧边栏出现重复条目，
+        // 删掉一条另一条还挂在同一对 == 上（真机表现为「删除后高亮还在」）
+        const existing = (await this.plugin.store.load(file.path)).annotations.find(a =>
+          a.type === 'highlight' && !a.deletedAt && normalizeText(a.text) === normalizeText(selection)
+        );
+        if (!existing) {
+          await this.plugin.store.addAnnotation(file.path, {
+            id: this.plugin.generateId(),
+            type: 'highlight',
+            text: selection,
+            color: '#FFC107',
+            line: this.computeLine(content, selection, editor, occurrence),
+            occurrence,
+            createdAt: Date.now(),
+          });
+        }
         this.plugin.refreshSidebar();
         new Notice('该文本已高亮');
         return;
@@ -2067,52 +2073,14 @@ export class MarkdownPatcher {
       }
     }
 
-    // 回退 5：分段包裹解包——创建端 wrapSegmented 对跨段落/跨标记选区产生多个 ==seg==，
-    // 单对正则无法匹配，这里在文档顺序上找连续 ==段== 窗口，拼接后与标注文本相等即整窗解包
+    // 回退 5：与创建端同源的解包——把标注文本在「剥离标记后的纯文本视图」里映射回原文区域，
+    // 吃掉区域内成对的 == 定界符（覆盖跨段落、跨 ** 边界被拆成多个 ==段== 的历史形态）
     if (annotation.type === 'highlight') {
-      const seg = this.unwrapSegmentedHighlight(content, annotation.text, occurrence);
+      const seg = unwrapSegmentedHighlight(content, annotation.text, occurrence);
       if (seg !== null) return seg;
     }
 
     return content;
-  }
-
-  /**
-   * 分段包裹解包：找出文档顺序上连续的 ==seg== 窗口，各段剥离内联标记并去空白后
-   * 拼接等于标注文本（剥离+去空白），则整窗解包。第 occurrence 个这样的窗口生效。
-   */
-  private unwrapSegmentedHighlight(content: string, annotationText: string, occurrence: number): string | null {
-    const target = this.stripInlineMarkdown(annotationText).replace(/\s+/g, '');
-    if (!target) return null;
-    const regex = /==([^=]+)==/g;
-    const matches: { start: number; end: number; inner: string }[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = regex.exec(content)) !== null) {
-      matches.push({ start: m.index, end: m.index + m[0].length, inner: m[1] });
-    }
-    if (matches.length < 2) return null;
-
-    let windowCount = 0;
-    for (let i = 0; i < matches.length; i++) {
-      let acc = '';
-      for (let j = i; j < matches.length; j++) {
-        acc += this.stripInlineMarkdown(matches[j].inner).replace(/\s+/g, '');
-        if (acc === target) {
-          if (windowCount === occurrence) {
-            // 从后往前解包，避免位置偏移
-            let out = content;
-            for (let k = j; k >= i; k--) {
-              out = out.substring(0, matches[k].start) + matches[k].inner + out.substring(matches[k].end);
-            }
-            return out;
-          }
-          windowCount++;
-          break;
-        }
-        if (acc.length > target.length) break;
-      }
-    }
-    return null;
   }
 
   /** 全局正则的第 nth（0-based）处替换；匹配次数不足返回 null */

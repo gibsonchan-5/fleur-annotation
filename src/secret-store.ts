@@ -25,12 +25,53 @@ export type SecretField = typeof SECRET_FIELDS[number];
 export type SecretBackend = 'system' | 'vault';
 
 /**
- * Secret IDs. Obsidian requires lowercase alphanumeric characters with
- * optional dashes, and namespaces them per app internally.
+ * Pre-1.4.0 secret id: one key, not tied to any host. Kept only so an existing
+ * install can be adopted once; see {@link hydrateSecrets} for when it is read.
  */
-export const SECRET_IDS: Record<SecretField, string> = {
-  apiKey: 'fleur-annotation-api-key',
-};
+export const LEGACY_API_KEY_SECRET_ID = 'fleur-annotation-api-key';
+
+/**
+ * Secret ids are namespaced **per API host**.
+ *
+ * Why: `data.json` syncs with the vault, but on the default backend the key does
+ * not — it lives in this device's keychain. Whoever can write the synced
+ * `data.json` could otherwise repoint `baseUrl` at their own server and the next
+ * AI call would carry this device's key straight to them: the key never leaves
+ * the device, but it does get *pointed* at them. `validateBaseUrl` cannot stop
+ * that, because a legitimate `https` attacker host is exactly what the
+ * "any OpenAI-compatible endpoint" feature has to allow.
+ *
+ * So the key is stored under the host it was entered for, and a host that was
+ * never bound gets no key at all.
+ */
+export function secretIdForHost(hostSlug: string): string {
+  return `${LEGACY_API_KEY_SECRET_ID}-${hostSlug}`;
+}
+
+/**
+ * Lowercase hostname turned into an Obsidian-safe secret-id suffix.
+ *
+ * Obsidian requires secret ids to be lowercase alphanumeric with optional
+ * dashes, so dots, ports and IPv6 brackets all get folded into dashes.
+ * Returns `null` when there is no usable host (empty/malformed/non-http URL),
+ * which also stops us from ever writing a junk-named keychain entry.
+ */
+export function hostSlugOf(baseUrl: string | undefined | null): string | null {
+  const raw = (baseUrl ?? '').trim();
+  if (!raw) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'https:' && protocol !== 'http:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host) return null;
+  const slug = host.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || null;
+}
 
 interface SecretStorageLike {
   getSecret?(id: string): string | null | Promise<string | null>;
@@ -109,15 +150,46 @@ export interface HydrateSecretsResult {
   migrated: SecretField[];
   /** Fields that were restored from the keychain. */
   hydrated: SecretField[];
+  /** Host slug the key is (or would be) bound to; `null` when baseUrl has no host. */
+  currentHost: string | null;
+  /**
+   * True when the keychain holds keys for other hosts but none for the current
+   * one — i.e. `baseUrl` moved to a host the user never bound. The key is left
+   * empty in that case and the UI asks for it, instead of silently shipping an
+   * existing key to the new address.
+   */
+  needsReEntry: boolean;
+}
+
+/** Normalise the persisted host list and register one host in it. */
+function rememberHost(settings: Record<string, unknown>, slug: string): void {
+  const list = Array.isArray(settings.boundKeyHosts) ? (settings.boundKeyHosts as unknown[]) : [];
+  if (!list.includes(slug)) list.push(slug);
+  settings.boundKeyHosts = list;
+}
+
+/**
+ * Has host-binding already taken effect on this install?
+ *
+ * Once it has, a key is never promoted to a *new* host from whatever plaintext
+ * happens to be in memory or on disk — that would be the exact bypass of the
+ * binding (an attacker only needs `apiKey` sitting in `data.json`... which they
+ * already have, so the meaningful case is the in-memory copy after a synced
+ * `baseUrl` change).
+ */
+function bindingIsActive(settings: Record<string, unknown>): boolean {
+  if (settings.keyHostMigrationDone === true) return true;
+  return Array.isArray(settings.boundKeyHosts) && settings.boundKeyHosts.length > 0;
 }
 
 /**
  * Reconciles secrets across the keychain, the in-memory settings object and
  * whatever plain-text values are still on disk.
  *
- * On the keychain backend the keychain always wins; a plain-text value is only
- * taken as the source when the keychain has nothing for that field yet, in
- * which case it is promoted into the keychain.
+ * On the keychain backend the keychain entry **for the current host** always
+ * wins. Only while binding is not yet active (a pre-1.4.0 install, or a fresh
+ * one) will the unscoped legacy entry or leftover plaintext be adopted — and
+ * then it is adopted *into* the current host's bucket, one time.
  *
  * On the vault backend the file is the source of truth and nothing is written
  * to the keychain, so the plain-text value is simply kept in memory and will
@@ -137,31 +209,52 @@ export async function hydrateSecrets(
   const keychainUsable = backend === 'system' && available;
   const migrated: SecretField[] = [];
   const hydrated: SecretField[] = [];
+  const currentHost = hostSlugOf(settings.baseUrl as string | undefined);
 
-  for (const field of SECRET_FIELDS) {
-    const id = SECRET_IDS[field];
-
-    if (keychainUsable) {
-      const stored = await readSecret(app, id);
-      if (stored) {
-        settings[field] = stored;
-        hydrated.push(field);
-        continue;
-      }
-    }
-
-    const inSettings = typeof settings[field] === 'string' ? (settings[field] as string) : '';
-    const onDisk = typeof legacy?.[field] === 'string' ? (legacy[field] as string) : '';
-    const plain = inSettings || onDisk;
-    if (!plain) continue;
-
-    settings[field] = plain;
-    if (!keychainUsable) continue;
-
-    if (await writeSecret(app, id, plain)) migrated.push(field);
+  // Vault backend: the file is the truth, keychain is not involved at all.
+  if (!keychainUsable) {
+    return { available, backend, migrated, hydrated, currentHost, needsReEntry: false };
   }
 
-  return { available, backend, migrated, hydrated };
+  // No usable host means there is nothing to bind to — and nothing to send.
+  if (!currentHost) {
+    settings.apiKey = '';
+    return { available, backend, migrated, hydrated, currentHost, needsReEntry: false };
+  }
+
+  // ① This host's own keychain entry wins.
+  const stored = await readSecret(app, secretIdForHost(currentHost));
+  if (stored) {
+    settings.apiKey = stored;
+    hydrated.push('apiKey');
+    rememberHost(settings, currentHost);
+    return { available, backend, migrated, hydrated, currentHost, needsReEntry: false };
+  }
+
+  // ② First run after the upgrade (or a fresh install): adopt the unscoped
+  // legacy key, or leftover plaintext, into this host's bucket exactly once.
+  if (!bindingIsActive(settings)) {
+    const legacyKey = await readSecret(app, LEGACY_API_KEY_SECRET_ID);
+    const inSettings = typeof settings.apiKey === 'string' ? (settings.apiKey as string) : '';
+    const onDisk = typeof legacy?.apiKey === 'string' ? (legacy.apiKey as string) : '';
+    const plain = legacyKey || inSettings || onDisk;
+
+    if (plain) {
+      settings.apiKey = plain;
+      if (await writeSecret(app, secretIdForHost(currentHost), plain)) {
+        migrated.push('apiKey');
+        rememberHost(settings, currentHost);
+        if (legacyKey) settings.keyHostMigrationDone = true;
+      }
+      return { available, backend, migrated, hydrated, currentHost, needsReEntry: false };
+    }
+
+    return { available, backend, migrated, hydrated, currentHost, needsReEntry: false };
+  }
+
+  // ③ Binding is active and this host was never bound: refuse to supply a key.
+  settings.apiKey = '';
+  return { available, backend, migrated, hydrated, currentHost, needsReEntry: true };
 }
 
 /**
@@ -172,6 +265,13 @@ export async function hydrateSecrets(
  * value. When the keychain is unavailable the plain-text value is kept, so
  * downgrading Obsidian never loses a key.
  *
+ * The keychain entry is the one **for the current host**. `keyHost` is the host
+ * the in-memory value actually came from; when it is supplied and disagrees with
+ * `baseUrl`'s host, the value is dropped instead of being rebound — otherwise
+ * changing `baseUrl` in the settings page would quietly authorise the old host's
+ * key for the new one, which is the bypass the whole per-host scheme exists to
+ * prevent.
+ *
  * On the vault backend the values are returned untouched — keeping them in
  * clear text is precisely what the user asked for.
  */
@@ -179,19 +279,41 @@ export async function scrubSecretsForPersistence(
   app: App | null | undefined,
   settings: Record<string, unknown>,
   backend: SecretBackend = 'system',
+  keyHost?: string | null,
 ): Promise<Record<string, unknown>> {
   const persisted: Record<string, unknown> = { ...settings };
 
   if (backend === 'vault') return persisted;
 
-  for (const field of SECRET_FIELDS) {
-    const value = typeof settings[field] === 'string' ? (settings[field] as string) : '';
-    if (!value) {
-      persisted[field] = '';
-      continue;
-    }
-    const stored = await writeSecret(app, SECRET_IDS[field], value);
-    persisted[field] = stored ? '' : value;
+  const slug = hostSlugOf(settings.baseUrl as string | undefined);
+
+  const value = typeof settings.apiKey === 'string' ? (settings.apiKey as string) : '';
+  if (!value) {
+    persisted.apiKey = '';
+    return persisted;
+  }
+
+  if (!slug) {
+    // No host to bind to: never write a key that could not be addressed.
+    persisted.apiKey = '';
+    return persisted;
+  }
+
+  if (keyHost && keyHost !== slug) {
+    // Key belongs to another host. Do not rebind it; blank it and let the UI ask.
+    persisted.apiKey = '';
+    settings.apiKey = '';
+    return persisted;
+  }
+
+  const stored = await writeSecret(app, secretIdForHost(slug), value);
+  if (stored) {
+    rememberHost(settings, slug);
+    persisted.boundKeyHosts = settings.boundKeyHosts;
+    persisted.apiKey = '';
+  } else {
+    // Keychain refused a verified write — keep the plaintext rather than lose it.
+    persisted.apiKey = value;
   }
 
   return persisted;
@@ -210,9 +332,10 @@ export interface SecretMigrationResult {
  * Carries the current secrets over to `target` when the user switches the
  * storage location.
  *
- * Moving to the keychain is verified write-by-write; moving back to the file
- * needs no extra work here because the caller simply stops blanking the
- * fields. Empty values are skipped, which makes this safe to call repeatedly.
+ * Moving to the keychain is verified write-by-write, into the entry for the
+ * host currently configured; moving back to the file needs no extra work here
+ * because the caller simply stops blanking the fields. Empty values are
+ * skipped, which makes this safe to call repeatedly.
  */
 export async function migrateSecrets(
   app: App | null | undefined,
@@ -222,19 +345,25 @@ export async function migrateSecrets(
   const moved: SecretField[] = [];
   const failed: SecretField[] = [];
 
-  for (const field of SECRET_FIELDS) {
-    const value = typeof settings[field] === 'string' ? (settings[field] as string) : '';
-    if (!value) continue;
+  const value = typeof settings.apiKey === 'string' ? (settings.apiKey as string) : '';
+  if (!value) return { ok: true, moved, failed };
 
-    if (target === 'vault') {
-      // Nothing to write: persistence keeps the value as-is from here on.
-      moved.push(field);
-      continue;
-    }
+  if (target === 'vault') {
+    // Nothing to write: persistence keeps the value as-is from here on.
+    moved.push('apiKey');
+    return { ok: true, moved, failed };
+  }
 
-    const ok = await writeSecret(app, SECRET_IDS[field], value);
-    if (ok) moved.push(field);
-    else failed.push(field);
+  const slug = hostSlugOf(settings.baseUrl as string | undefined);
+  if (!slug) return { ok: false, moved, failed: ['apiKey'] };
+
+  const ok = await writeSecret(app, secretIdForHost(slug), value);
+  if (ok) {
+    rememberHost(settings, slug);
+    settings.keyHostMigrationDone = true;
+    moved.push('apiKey');
+  } else {
+    failed.push('apiKey');
   }
 
   return { ok: failed.length === 0, moved, failed };

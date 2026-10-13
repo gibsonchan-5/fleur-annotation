@@ -11,6 +11,7 @@ import {
   secretStorageAvailable,
   migrateSecrets,
   resolveBackend,
+  hostSlugOf,
   type SecretBackend,
 } from './secret-store';
 import { getFleurDictBridge, queryMeaning, type FleurDictBridge } from './dict-bridge';
@@ -22,6 +23,16 @@ export default class FleurAnnotationPlugin extends Plugin {
   settings: FleurSettings = DEFAULT_SETTINGS;
   /** 本机 Obsidian 是否支持官方 SecretStorage（系统钥匙串）。 */
   secretStorageAvailable = false;
+
+  /**
+   * 内存里那把 API Key 实际属于哪个主机 slug（运行时状态，**不落 data.json**）。
+   *
+   * 这是主机绑定的关键一环：光靠「按主机分桶」还不够——用户在设置页把 Base URL
+   * 从 A 改成 B 后，任何一次 saveSettings 都会把内存里 A 的密钥写进 B 的桶，
+   * 等于自己把钥匙递过去。有了这个字段，scrub 就能识破「密钥与当前主机不匹配」
+   * 并拒绝改绑，UI 也会在主机变化时立刻清空密钥。见 secret-store.ts。
+   */
+  keyHost: string | null = null;
 
   /** 独立生词本跨设备同步（wordbookSync 开关，默认关；详见 wordbook-sync.ts） */
   wordbookSync = new WordbookSync(this.app, this);
@@ -372,7 +383,7 @@ export default class FleurAnnotationPlugin extends Plugin {
       await this.saveSettings();
     }
 
-    // API Key 存入系统钥匙串；磁盘上若还留有明文，在这里迁走并清掉。
+    // API Key 存入系统钥匙串（按主机分桶）；磁盘上若还留有明文，在这里迁走并清掉。
     // 用户切到 data.json 模式时则反其道行之：文件即真相，不写钥匙串。
     this.secretStorageAvailable = secretStorageAvailable(this.app);
     const secretState = await hydrateSecrets(
@@ -381,9 +392,17 @@ export default class FleurAnnotationPlugin extends Plugin {
       raw as Record<string, unknown> | null,
       this.secretBackend,
     );
+    this.keyHost = secretState.migrated.length > 0 || secretState.hydrated.length > 0
+      ? secretState.currentHost
+      : null;
     if (secretState.migrated.length > 0) {
       await this.saveSettings();
       new Notice('FleurAnnotation：API Key 已移入系统钥匙串，data.json 中不再保存明文');
+    }
+    // 密钥与主机不匹配：baseUrl 被换成了一个从未绑定过的主机（可能是同步进来的
+    // data.json 被改过）。这里只提示、不自动发任何请求，密钥保持为空。
+    if (secretState.needsReEntry) {
+      new Notice('FleurAnnotation：API 地址已变更为一个尚未绑定密钥的主机，请重新输入 API Key');
     }
 
     // 用户要求默认按笔记上下文排序：仅一次把旧 time 设置迁移为 line，之后尊重用户选择
@@ -395,15 +414,44 @@ export default class FleurAnnotationPlugin extends Plugin {
   }
 
   async saveSettings() {
-    // 密钥只写系统钥匙串；写盘时从副本里抹掉（钥匙串不可用时保留明文，避免丢密钥）。
-    // data.json 模式下原样落盘——明文正是用户的选择。
+    // 密钥只写系统钥匙串（且只写进它所属主机的桶）；写盘时从副本里抹掉
+    // （钥匙串不可用时保留明文，避免丢密钥）。data.json 模式下原样落盘——明文正是用户的选择。
     await this.saveData(
       await scrubSecretsForPersistence(
         this.app,
         this.settings as unknown as Record<string, unknown>,
         this.secretBackend,
+        this.keyHost,
       ),
     );
+  }
+
+  /**
+   * 更换 API 地址的唯一入口（设置页手填与提供商下拉都走这里）。
+   *
+   * 主机变了就立刻丢掉内存里的密钥：那把钥匙是为上一个主机录入的，
+   * 留着它只会让下一次保存把它改绑到新地址上——正是要防的事。
+   * 回到已绑定过的主机时不用重填，下次 hydrate 会自己从对应的桶里取回来。
+   */
+  async setBaseUrl(newUrl: string): Promise<{ hostChanged: boolean }> {
+    const nextHost = hostSlugOf(newUrl);
+    const previousHost = hostSlugOf(this.settings.baseUrl);
+    const hostChanged = nextHost !== previousHost;
+
+    this.settings.baseUrl = newUrl;
+    if (hostChanged) {
+      this.settings.apiKey = '';
+      this.keyHost = null;
+    }
+    await this.saveSettings();
+    return { hostChanged };
+  }
+
+  /** 用户亲手录入密钥：此刻起它被认定属于当前主机。 */
+  async setApiKey(value: string): Promise<void> {
+    this.settings.apiKey = value;
+    this.keyHost = value ? hostSlugOf(this.settings.baseUrl) : null;
+    await this.saveSettings();
   }
 
   /**
@@ -429,6 +477,12 @@ export default class FleurAnnotationPlugin extends Plugin {
       this.settings.secretStorageMode = previous;
       await this.saveSettings();
       return { ok: false, failed: [...result.failed] };
+    }
+
+    // 搬进钥匙串时 migrateSecrets 写的是当前主机的桶，所以运行时归属也要跟上，
+    // 否则下一次 saveSettings 会因为 keyHost 为空而拒绝改绑、把密钥留在原地。
+    if (target === 'system' && result.moved.length > 0) {
+      this.keyHost = hostSlugOf(this.settings.baseUrl);
     }
 
     await this.saveSettings();

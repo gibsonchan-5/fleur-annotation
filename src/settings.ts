@@ -1,7 +1,7 @@
 import { App, PluginSettingTab, Setting, DropdownComponent, Notice } from 'obsidian';
 import type FleurAnnotationPlugin from './main';
 import { getFleurDictBridge } from './dict-bridge';
-import { webSearchMode } from './ai-service';
+import { webSearchMode, validateBaseUrl } from './ai-service';
 import { WordbookManagerModal } from './wordbook-manager-modal';
 import {
   PROMPT_PRESETS,
@@ -30,10 +30,18 @@ export interface FleurSettings {
   baseUrl: string;
   model: string;
   /**
-   * 联网搜索（仅阿里云百炼/千问支持）：请求体带 enable_search，让模型先检索再生成。
-   * 非 DashScope 接口不认这个字段，所以实际发送前还要按提供商再判一次（见 ai-service.ts）。
+   * 联网搜索：由端点决定发什么字段（见 ai-service.ts 的 webSearchMode）。
+   * 非支持端点不会显示这一项，也不会多发任何字段。
    */
   aiWebSearch: boolean;
+  /**
+   * 已绑定过 API Key 的主机 slug 清单（**非机密**，主机名本来就在 baseUrl 里）。
+   * 密钥按主机分桶存进钥匙串；当前主机不在此列且没有属于它的密钥时，
+   * 一律要求重新输入，避免同步进来的 data.json 把旧密钥指向新地址。见 secret-store.ts。
+   */
+  boundKeyHosts?: string[];
+  /** 一次性迁移标记：不分主机的旧密钥已被收养进当前主机的桶，此后不再认旧密钥。 */
+  keyHostMigrationDone?: boolean;
   temperature: number;
   maxTokens: number;
   topP: number;
@@ -92,6 +100,8 @@ export const DEFAULT_SETTINGS: FleurSettings = {
   // Model Not Exist），现行正式模型名是 deepseek-flash（V4.1 Flash）
   model: 'deepseek-flash',
   aiWebSearch: false,
+  boundKeyHosts: [],
+  keyHostMigrationDone: false,
   highlightColor: '#FFD43B',
   underlineStyle: 'solid',
   underlineColor: '#E8590C',
@@ -160,7 +170,9 @@ export class FleurSettingTab extends PluginSettingTab {
           this.plugin.settings.aiProvider = value;
           const defaults = PROVIDER_DEFAULTS[value];
           if (defaults) {
-            this.plugin.settings.baseUrl = defaults.baseUrl;
+            // 走 setBaseUrl：换到另一家主机会连带清空内存里的密钥，
+            // 否则这一次保存就会把上一家的钥匙改绑到新家名下。
+            await this.plugin.setBaseUrl(defaults.baseUrl);
             this.plugin.settings.model = defaults.model;
           }
           await this.plugin.saveSettings();
@@ -220,20 +232,22 @@ export class FleurSettingTab extends PluginSettingTab {
         text.setPlaceholder('sk-...')
           .setValue(this.plugin.settings.apiKey)
           .onChange(async (value) => {
-            this.plugin.settings.apiKey = value;
-            await this.plugin.saveSettings();
+            // 走 setApiKey：把这把密钥认领到当前主机名下，之后才会写进该主机的钥匙串桶。
+            await this.plugin.setApiKey(value);
           });
       });
 
     new Setting(containerEl)
       .setName('Base URL')
-      .setDesc('API 基础 URL')
+      .setDesc('API 基础 URL。只接受 https 地址；本机回环（localhost / 127.0.0.1）可用 http。改动主机后需重新输入 API Key')
       .addText(text => text
         .setPlaceholder('https://api.deepseek.com/v1')
         .setValue(this.plugin.settings.baseUrl)
         .onChange(async (value) => {
-          this.plugin.settings.baseUrl = value;
-          await this.plugin.saveSettings();
+          const { hostChanged } = await this.plugin.setBaseUrl(value);
+          if (hostChanged && value.trim()) {
+            new Notice('FleurAnnotation：API 地址的主机已变更，请重新输入 API Key');
+          }
         }));
 
     new Setting(containerEl)
@@ -411,7 +425,21 @@ export class FleurSettingTab extends PluginSettingTab {
           btn.setDisabled(true);
           try {
             const { baseUrl, apiKey, model } = this.plugin.settings;
-            const response = await fetch(`${baseUrl}/chat/completions`, {
+            // 这个按钮也会带上 Bearer 密钥出网，所以必须走与 streamChat 同一套校验，
+            // 否则「测试连接」就成了绕过 Base URL 防护的旁路。
+            const guard = validateBaseUrl(baseUrl);
+            if (!guard.ok) {
+              btn.setButtonText('✗ 地址不合法');
+              btn.buttonEl.addClass('fleur-test-error');
+              new Notice(`FleurAnnotation：${guard.reason}`);
+              setTimeout(() => {
+                btn.setButtonText('测试');
+                btn.setDisabled(false);
+                btn.buttonEl.removeClass('fleur-test-error');
+              }, 3000);
+              return;
+            }
+            const response = await fetch(`${guard.url}/chat/completions`, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',

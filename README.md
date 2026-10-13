@@ -109,6 +109,8 @@ Your API key stays on your device. By default it is kept in the system keychain 
 
 Because that Base URL decides where the key goes, it is validated before every request: the address must parse, must not embed credentials, and must use HTTPS — plain HTTP is accepted only for loopback hosts (`localhost`, `127.0.0.1`, `::1`), so a local proxy such as Ollama or LM Studio keeps working while a cleartext downgrade to a remote host is refused. Any valid HTTPS host is still accepted, since pointing at your own gateway is the point of an OpenAI-compatible setting; the check is a transport-integrity guard, not a host allowlist.
 
+Keys are therefore also **bound to the host they were entered for**: each host gets its own keychain entry, and the list of bound hosts is kept in `data.json` (host names are not secret — they are already in your Base URL). If a synced `data.json` arrives whose Base URL points at a host you never bound, the plugin will not hand an existing key to it; it clears the key and asks you to re-enter it once. Switching back to a previously bound host restores its key automatically. On first launch after upgrading, your existing single key is adopted into the entry for whichever host is configured at that moment, so no re-entry is needed unless you subsequently change host.
+
 One local detail worth knowing: exported annotation notes carry a `source:` field in their frontmatter with the vault-relative path of the annotated note. That file is written into your own vault and is never uploaded anywhere. The optional local wordbook lives in `FleurAnnotation/data/` inside your vault (or syncs through FleurDict if you enable that), and never leaves your device.
 
 ## Development
@@ -210,5 +212,7 @@ FleurAnnotation 是一个 Obsidian 插件，为 Markdown 文件提供智能阅�
 API Key 始终留在你自己的设备上。默认通过 Obsidian 的 SecretStorage 存进系统钥匙串，因此不写入 `data.json`，也不会随 vault 同步；如果你把「密钥保存位置」改成 `data.json`，密钥将以明文存在 vault 内并随其同步——这是你主动选择的取舍，设置页也会给出提示。密钥只会作为 `Bearer` 令牌发往你填写的那个 Base URL。
 
 由于 Base URL 决定了密钥的去向，插件在**每次发请求前**都会校验它：地址必须能解析、不得内嵌账号密码、且必须使用 HTTPS；明文 http 只对本机回环地址（`localhost`、`127.0.0.1`、`::1`）放行，这样 Ollama / LM Studio 这类本地代理照常可用，而把流量降级到远端明文地址会被拒绝。任何合法的 https 主机仍然放行——「能指向自建网关」正是 OpenAI 兼容设置的意义所在。所以这一层是传输完整性防护，不是主机白名单。
+
+因此密钥还会**与录入它的主机绑定**：每个主机在钥匙串里各占一条，已绑定过哪些主机记在 `data.json` 里（主机名不是机密，它本来就在你的 Base URL 中）。如果同步过来的 `data.json` 指向一个你从未绑定过的主机，插件不会把已有密钥交给它——而是清空并要求你重新输入一次；切回曾经绑定的主机时，对应密钥会自动恢复。升级到本版后的首次启动，会把原有那把不分主机的密钥收养到「当时所配置的那个主机」名下，因此除非你之后更换主机，否则不需要重新输入。
 
 另外一点本地细节：导出的批注笔记，其 frontmatter 里会有 `source:` 字段，记录被批注笔记在 vault 内的相对路径。这个文件只写进你自己的 vault，不会上传到任何地方。可选的本地生词本保存在 vault 内的 `FleurAnnotation/data/` 目录（或在设置里交给 FleurDict 同步），同样不会离开你的设备。

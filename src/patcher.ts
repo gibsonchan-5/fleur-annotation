@@ -1073,6 +1073,32 @@ export class MarkdownPatcher {
     return undefined;
   }
 
+  /**
+   * 清掉浏览器原生选区。
+   *
+   * 为什么需要：阅读模式下建完标注走的是 vault.modify + setViewState 强制重载，
+   * 而**重载不会带走 DOM 选区**。主题的 ::selection 是半透明底色并且自带 color，
+   * 于是它继续糊在刚生成的 <mark> 上：黄底叠蓝底＝橄榄灰，字也被 ::selection 的
+   * color 压成灰色，看起来就是「选中一段加高亮，结果整段变灰」。
+   * 点一下别处即恢复，所以不影响最终高亮呈现 —— 但这一屏是脏的。
+   *
+   * 清两次：先立刻清，再排一帧兜底。预览 DOM 是异步重建的，
+   * 部分主题/WebView 会在重建后把选区恢复一次。
+   */
+  private clearDomSelection() {
+    const run = () => {
+      try {
+        const sel = document.getSelection();
+        if (sel && !sel.isCollapsed) sel.removeAllRanges();
+      } catch {
+        // 文档正在替换时个别 WebView 会抛，忽略即可：清不掉也只是回到旧观感
+      }
+    };
+    run();
+    setTimeout(run, 0);
+    setTimeout(run, 80);
+  }
+
   private async addHighlight(selection: string, editor: Editor | null, inReadingMode: boolean, occurrence = 0) {
 
     const file = this.plugin.app.workspace.getActiveFile();
@@ -1133,6 +1159,8 @@ export class MarkdownPatcher {
           type: 'markdown',
           state: { file: file.path, mode: 'preview' }
         });
+        // 阅读模式重载后选区还挂在旧 range 上，会把新 mark 糊成灰底
+        this.clearDomSelection();
 
       } else {
         // 匹配失败：不写入批注，否则侧边栏出现幻影条目而正文永远无法渲染高亮
@@ -1184,6 +1212,7 @@ export class MarkdownPatcher {
           type: 'markdown',
           state: { file: file.path, mode: 'preview' }
         });
+        this.clearDomSelection();
       } else {
         new Notice('FleurAnnotation：未能在原文中定位所选文本，未添加划线');
         return;
@@ -1234,6 +1263,7 @@ export class MarkdownPatcher {
           type: 'markdown',
           state: { file: file.path, mode: 'preview' }
         });
+        this.clearDomSelection();
       } else {
         new Notice('FleurAnnotation：未能在原文中定位所选文本，未添加批注');
         return;
@@ -2017,6 +2047,8 @@ export class MarkdownPatcher {
           type: 'markdown',
           state: { file: file.path, mode: 'preview' }
         });
+        // 删除后同样别让旧选区糊在剩余正文上
+        this.clearDomSelection();
       }
     }
 

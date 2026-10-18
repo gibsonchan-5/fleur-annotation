@@ -3,7 +3,7 @@
   "name": "FleurAnnotation",
   "version": "1.4.0",
   "minAppVersion": "1.8.0",
-  "description": "Smart reading and annotation plugin for Markdown with highlights, underlines, AI annotations and translation.",
+  "description": "Highlight, underline and comment on Markdown, with AI explanations, translations and annotations.",
   "author": "gibsonchan5",
   "isDesktopOnly": false
 }

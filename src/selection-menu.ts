@@ -34,6 +34,7 @@ const LUCIDE_PATHS: Record<string, string> = {
   'chevron-up': '<polyline points="18 15 12 9 6 15"/>',
   'chevron-down': '<polyline points="6 9 12 15 18 9"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  'grip-vertical': '<circle cx="9" cy="12" r="1"/><circle cx="9" cy="5" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="19" r="1"/>',
 };
 
 /** 生成 lucide 图标 DOM（16×16，stroke currentColor） */

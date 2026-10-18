@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "deploy": "npm run build && cp main.js styles.css manifest.json \"${FLEUR_VAULT:?请先 export FLEUR_VAULT=你的 vault 路径}/.obsidian/plugins/fleur-annotation/\" && echo '✓ 已部署（重载插件后生效）'",
     "test": "for t in test/*.test.ts; do b=${t%.ts}; npx esbuild \"$t\" --bundle --format=esm --platform=node --target=esnext --alias:obsidian=./test/obsidian-mock.ts --outfile=\"$b.mjs\" --log-level=error || exit 1; echo \"── $t\"; node \"$b.mjs\" || exit 1; done",
     "version": "node version-bump.mjs && git add manifest.json versions.json"
   },

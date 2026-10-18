@@ -323,14 +323,24 @@ export class SidebarView extends ItemView {
     display.addClass('fleur-comment-display');
 
     const commentText = stripMarkdown(ann.comment || '');
-    display.textContent = commentText;
+
+    // AI 写入的批注带原始 Markdown（commentMd）→ 按 Markdown 渲染，限高滚动；
+    // 普通批注保持纯文本 + 4 行截断 + 展开切换
+    const isMd = !!ann.commentMd;
+    if (isMd) {
+      display.addClass('fleur-md');
+      MarkdownRenderer.renderMarkdown(ann.commentMd!, display, this.getFilePath(), this)
+        .catch(() => { display.textContent = commentText; });
+    } else {
+      display.textContent = commentText;
+    }
     display.title = '单击定位到原文 · 双击编辑批注';
 
-    // 展开提示（文本超过80字时显示）
+    // 展开提示（文本超过80字时显示；Markdown 渲染走限高滚动，不需要）
     let expanded = false;
     const toggleHint = slot.createDiv({ text: '展开全文 ›' });
     toggleHint.addClass('fleur-comment-toggle-hint');
-    const needsToggle = commentText.length > 80;
+    const needsToggle = !isMd && commentText.length > 80;
     toggleHint.setCssStyles({ display: needsToggle ? '' : 'none' });
     toggleHint.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -405,6 +415,8 @@ export class SidebarView extends ItemView {
 
     const doSave = async () => {
       ann.comment = textarea.value.trim();
+      // 手工编辑后内容以纯文本为准，原始 Markdown 不再有效
+      ann.commentMd = undefined;
       if (ann.comment) {
         await this.syncAnnotationToFile(ann);
       } else {

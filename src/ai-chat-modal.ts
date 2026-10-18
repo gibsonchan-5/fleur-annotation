@@ -57,7 +57,9 @@ export class AIChatPanel {
   constructor(
     private plugin: FleurAnnotationPlugin,
     private selectedText: string,
-    private mode: 'explain' | 'translate' = 'explain'
+    private mode: 'explain' | 'translate' = 'explain',
+    /** 打开面板时所选文本是同文本的第几处出现（0-based）；写入批注时用于把 ==包裹== 落到用户所选的那一处 */
+    private occurrence = 0
   ) {}
 
   open(anchorX?: number, anchorY?: number) {
@@ -354,7 +356,7 @@ export class AIChatPanel {
       flash(label, '已复制', '复制');
     });
     makeBtn('pen-line', '写入批注', (btn, label) => {
-      void this.plugin.patcher.writeAIAnnotation(this.selectedText, getContent()).then((ok) => {
+      void this.plugin.patcher.writeAIAnnotation(this.selectedText, getContent(), this.occurrence).then((ok) => {
         if (ok) flash(label, '已写入', '写入批注');
         else btn.addClass('is-failed');
       });

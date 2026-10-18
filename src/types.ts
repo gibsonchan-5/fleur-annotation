@@ -6,6 +6,9 @@ export interface Annotation {
   occurrence?: number;  // 同文本多次出现时的第几处（0-based），用于定位/删除正确的包裹
   text: string;
   comment?: string;
+  /** AI 写入时保留的原始 Markdown（侧边栏/气泡按 Markdown 渲染）。
+   *  comment 是剥离后的单行纯文本 —— 文件内 %%…%% 标记与删除匹配的事实来源；二者语义不同。 */
+  commentMd?: string;
   color?: string;
   underlineStyle?: 'solid' | 'dashed' | 'dotted' | 'wavy';
   createdAt: number;

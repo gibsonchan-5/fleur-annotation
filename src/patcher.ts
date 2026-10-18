@@ -1,6 +1,6 @@
 // Markdown 编辑器拦截 + 右键菜单 + 侵入式编辑
 // 支持 Live Preview 模式和 Reading Mode
-import { Menu, MarkdownView, Notice, Modal, TFile, Platform, setIcon } from 'obsidian';
+import { Menu, MarkdownRenderer, MarkdownView, Notice, Modal, TFile, Platform, setIcon } from 'obsidian';
 import type { Editor, MarkdownPreviewView } from 'obsidian';
 import type FleurAnnotationPlugin from './main';
 import type { Annotation } from './types';
@@ -9,6 +9,9 @@ import { getFleurDictBridge, isDictWord, type FleurDictBridge } from './dict-bri
 import { StandaloneDictPopup } from './standalone-dict';
 import { showSelectionMenu, lucideIcon, type SelectionMenuEntry } from './selection-menu';
 import { wrapSelection, appendToSelection, findAndReplace, findNthIndex, wrapSegmented, unwrapSegmentedHighlight, getBodyStartOffset, getReadingModeSelection, getReadingModeOccurrence, isInReadingMode, isInLivePreview, stripMarkdown, escapeRegex, normalizeText } from './editor';
+
+/** 气泡注入的节流间隔（ms）：连续 DOM 变更下最多这么频繁地注入一次 */
+const INJECT_THROTTLE_MS = 300;
 
 // ═══════════════════════════════════════════
 //  定位辅助：文本归一化 / 多级匹配 / 滚动容器
@@ -235,13 +238,19 @@ export class MarkdownPatcher {
 
   /** 当前悬浮的气泡 */
   private tooltipEl: HTMLElement | null = null;
+  /** 批注窗锚点（气泡图标位置）：展开/收起后按它重新钳制落位 */
+  private tooltipAnchorRect: DOMRect | null = null;
+  /** 正在拖拽批注窗：拖拽期间不安排 mouseleave 隐藏 */
+  private tooltipDragging = false;
   /** 当前气泡的隐藏定时器 */
   private tooltipHideTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** DOM 变更观察器，用于注入批注气泡 */
   private observer: MutationObserver | null = null;
-  /** 注入 debounce 定时器 */
+  /** 注入调度的冷却计时器（前沿节流） */
   private injectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 冷却期内是否又有 DOM 变更：有则在冷却结束时补注入一次 */
+  private injectPending = false;
 
   /** 保存最近一次选中的文本（用于右键菜单） */
   private lastSelection: string | null = null;
@@ -296,15 +305,34 @@ export class MarkdownPatcher {
     if (this.mSelTimer) clearTimeout(this.mSelTimer);
     this.hideMobileSelectionBar();
     if (this.observer) { this.observer.disconnect(); this.observer = null; }
-    if (this.injectTimer) clearTimeout(this.injectTimer);
+    if (this.injectTimer) { clearTimeout(this.injectTimer); this.injectTimer = null; }
+    this.injectPending = false;
     this.removeTooltip();
     this.hideMobileAnnotationCard();
   }
 
-  /** debounce 300ms 后注入气泡 */
+  /**
+   * 请求注入气泡：前沿触发的节流（连续变更下抗饿死）。
+   * 不在冷却期 → 立即注入并进入 INJECT_THROTTLE_MS 冷却；冷却期内 → 只登记「待补一次」，
+   * 且不重置已排定的定时器（关键：旧实现是尾随 debounce，每个变更都重排 300ms，
+   * 阅读视图打开长笔记时 childList 变更近乎连续 → 定时器被无限顺延 → 气泡长时间不出现）。
+   */
   private scheduleInject() {
-    if (this.injectTimer) clearTimeout(this.injectTimer);
-    this.injectTimer = setTimeout(() => this.injectCommentBubbles(), 300);
+    if (this.injectTimer) {
+      this.injectPending = true;
+      return;
+    }
+    this.runInject();
+  }
+
+  /** 真正注入并进入冷却；冷却结束时若期间有变更，再补注入一次 */
+  private runInject() {
+    this.injectPending = false;
+    this.injectTimer = setTimeout(() => {
+      this.injectTimer = null;
+      if (this.injectPending) this.runInject();
+    }, INJECT_THROTTLE_MS);
+    void this.injectCommentBubbles();
   }
 
   /** 主动触发注入（供外部调用，如批注增删后） */
@@ -489,10 +517,13 @@ export class MarkdownPatcher {
 
     menu.addSeparator();
 
+    // AI 面板带上门牌号（同文本第几处），写入批注时才能落对位置
+    const editorOcc = this.editorOccurrence(view.editor, selection);
+
     menu.addItem((item) => {
       item.setTitle('AI 解释');
       item.setIcon('sparkles');
-      item.onClick(() => this.askAIExplain(selection));
+      item.onClick(() => this.askAIExplain(selection, undefined, undefined, editorOcc));
     });
 
     // ── 译（整合入口，对齐 fleurEpub）：单词/短语 → 查词+详解；句子 → AI 翻译 ──
@@ -510,7 +541,7 @@ export class MarkdownPatcher {
       menu.addItem((item) => {
         item.setTitle('AI 翻译');
         item.setIcon('languages');
-        item.onClick(() => this.askAITranslate(selection));
+        item.onClick(() => this.askAITranslate(selection, undefined, undefined, editorOcc));
       });
     }
   }
@@ -596,7 +627,7 @@ export class MarkdownPatcher {
     });
     bar.createDiv('fleur-mselbar-sep');
     mkBtn('sparkles', 'AI 解释', () => {
-      this.useMobileSelection((sel) => this.askAIExplain(sel));
+      this.useMobileSelection((sel, _view, _inReading, occ) => this.askAIExplain(sel, undefined, undefined, occ));
     });
     // ── 译（整合入口，对齐 fleurEpub）：单词/短语 → 查词+详解；句子 → AI 翻译 ──
     // 查词需在收起工具条前先取选区锚点（点按后选区塌缩取不到坐标）
@@ -614,7 +645,7 @@ export class MarkdownPatcher {
       });
     } else {
       mkBtn('languages', 'AI 翻译选中文本', () => {
-        this.useMobileSelection((sel) => this.askAITranslate(sel));
+        this.useMobileSelection((sel, _view, _inReading, occ) => this.askAITranslate(sel, undefined, undefined, occ));
       });
     }
 
@@ -687,7 +718,7 @@ export class MarkdownPatcher {
       { icon: 'underline', label: '添加划线', onClick: () => this.addUnderline(selection, null, true, occurrence) },
       { icon: 'message-square', label: '添加批注', onClick: () => this.showCommentModal(selection, null, true, occurrence) },
       'separator',
-      { icon: 'sparkles', label: 'AI 解释', onClick: () => this.askAIExplain(selection, e.clientX, e.clientY) },
+      { icon: 'sparkles', label: 'AI 解释', onClick: () => this.askAIExplain(selection, e.clientX, e.clientY, occurrence) },
     ];
 
     // ── 译（整合入口，对齐 fleurEpub）：单词/短语 → 查词+详解；句子 → AI 翻译 ──
@@ -701,7 +732,7 @@ export class MarkdownPatcher {
       entries.push({
         icon: 'languages',
         label: 'AI 翻译',
-        onClick: () => this.askAITranslate(selection, e.clientX, e.clientY),
+        onClick: () => this.askAITranslate(selection, e.clientX, e.clientY, occurrence),
       });
     }
 
@@ -756,30 +787,52 @@ export class MarkdownPatcher {
     this.tooltipEl = document.body.createDiv('fleur-annotation-tooltip');
     this.tooltipEl.dataset['tooltipFor'] = annotationId;
     this.tooltipEl.addClass('fleur-annotation-tooltip');
+    // 记录锚点（气泡图标位置）：展开/收起、重新落位都按它钳制
+    this.tooltipAnchorRect = bubble.getBoundingClientRect();
     const cleanText = stripMarkdown(annotation.comment || '');
+
+    // 顶部拖拽手柄：按住可把批注窗拖到任意位置（长批注遮住正文时挪开）
+    const dragHandle = this.tooltipEl.createDiv('fleur-tooltip-drag-handle');
+    dragHandle.setAttribute('aria-label', '拖拽移动批注窗');
+    const grip = lucideIcon('grip-vertical', 12);
+    if (grip) dragHandle.appendChild(grip);
+    this.setupTooltipDrag(dragHandle);
 
     // 文本容器：JS 控制截断，不依赖 CSS line-clamp
     const textContainer = this.tooltipEl.createDiv('fleur-tooltip-text');
-    const MAX_CHARS = 120;
-    const isLong = cleanText.length > MAX_CHARS;
-    textContainer.textContent = isLong ? cleanText.slice(0, MAX_CHARS) + '...' : cleanText;
 
-    // 展开/收起提示
-    let tooltipExpanded = false;
-    const tooltipHint = this.tooltipEl.createDiv('fleur-tooltip-toggle-hint');
-    tooltipHint.textContent = '展开全文 ›';
-    tooltipHint.setCssStyles({ display: isLong ? 'block' : 'none' });
-    tooltipHint.addEventListener('click', (e) => {
-      e.stopPropagation();
-      tooltipExpanded = !tooltipExpanded;
-      if (tooltipExpanded) {
-        textContainer.textContent = cleanText;
-        tooltipHint.textContent = '收起 ▲';
-      } else {
-        textContainer.textContent = cleanText.slice(0, MAX_CHARS) + '...';
-        tooltipHint.textContent = '展开全文 ›';
-      }
-    });
+    // AI 写入的批注带原始 Markdown（commentMd）→ 按 Markdown 渲染，内容区限高滚动
+    if (annotation.commentMd) {
+      textContainer.addClass('fleur-md');
+      MarkdownRenderer.renderMarkdown(annotation.commentMd, textContainer, '', this.plugin as any)
+        .catch(() => {
+          // 渲染失败回退纯文本
+          textContainer.textContent = cleanText;
+        });
+    } else {
+      const MAX_CHARS = 120;
+      const isLong = cleanText.length > MAX_CHARS;
+      textContainer.textContent = isLong ? cleanText.slice(0, MAX_CHARS) + '...' : cleanText;
+
+      // 展开/收起提示
+      let tooltipExpanded = false;
+      const tooltipHint = this.tooltipEl.createDiv('fleur-tooltip-toggle-hint');
+      tooltipHint.textContent = '展开全文 ›';
+      tooltipHint.setCssStyles({ display: isLong ? 'block' : 'none' });
+      tooltipHint.addEventListener('click', (e) => {
+        e.stopPropagation();
+        tooltipExpanded = !tooltipExpanded;
+        if (tooltipExpanded) {
+          textContainer.textContent = cleanText;
+          tooltipHint.textContent = '收起 ▲';
+        } else {
+          textContainer.textContent = cleanText.slice(0, MAX_CHARS) + '...';
+          tooltipHint.textContent = '展开全文 ›';
+        }
+        // 展开/收起会改变批注窗高度（内容区已限高滚动）：按锚点重新钳制落位
+        if (this.tooltipAnchorRect) this.placeTooltip(this.tooltipAnchorRect);
+      });
+    }
 
     // tooltip 自身的鼠标事件：进入时取消隐藏，离开时延迟隐藏
     this.tooltipEl.addEventListener('mouseenter', () => {
@@ -789,24 +842,69 @@ export class MarkdownPatcher {
       }
     });
     this.tooltipEl.addEventListener('mouseleave', () => {
-      this.scheduleHideTooltip();
+      // 拖拽中（鼠标可能带出窗外）不安排隐藏
+      if (!this.tooltipDragging) this.scheduleHideTooltip();
     });
 
-    // 定位到气泡图标下方
-    const rect = bubble.getBoundingClientRect();
-    this.tooltipEl.setCssStyles({
-      left: `${rect.left}px`,
-      top: `${rect.bottom + 6}px`
-    });
-
+    // 先挂载测得实际尺寸，再按锚点钳制落位：优先气泡下方，放不下移上方，
+    // 上方也放不下则钳回视口内（此前上方翻转未钳制 top，长批注会顶出屏幕上沿，
+    // 窗口上半截不可见）
     document.body.appendChild(this.tooltipEl);
     requestAnimationFrame(() => { this.tooltipEl!.addClass('is-visible'); });
+    if (this.tooltipAnchorRect) this.placeTooltip(this.tooltipAnchorRect);
+  }
 
-    // 如果气泡超出屏幕底部，翻到上方
-    const tooltipRect = this.tooltipEl.getBoundingClientRect();
-    if (tooltipRect.bottom > window.innerHeight - 10) {
-      this.tooltipEl.setCssStyles({ top: `${rect.top - tooltipRect.height - 6}px` });
+  /** 按锚点（气泡图标）定位批注窗并钳制进视口：优先锚点下方，放不下移上方，均放不下贴边 */
+  private placeTooltip(anchor: DOMRect) {
+    const el = this.tooltipEl;
+    if (!el) return;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    const margin = 8;
+    const gap = 6;
+    let top = anchor.bottom + gap;
+    if (top + h > window.innerHeight - margin) {
+      top = anchor.top - gap - h;
     }
+    top = Math.min(Math.max(margin, top), Math.max(margin, window.innerHeight - h - margin));
+    const left = Math.min(Math.max(margin, anchor.left), Math.max(margin, window.innerWidth - w - margin));
+    el.setCssStyles({ left: `${left}px`, top: `${top}px` });
+  }
+
+  /** 顶部手柄拖拽整个批注窗：拖拽期间不隐藏，全程钳制在视口内，松手停留原地 */
+  private setupTooltipDrag(handle: HTMLElement) {
+    handle.addEventListener('mousedown', (e) => {
+      const el = this.tooltipEl;
+      if (!el) return;
+      e.preventDefault();
+      e.stopPropagation();
+      // 拖拽期间取消自动隐藏
+      if (this.tooltipHideTimer) {
+        clearTimeout(this.tooltipHideTimer);
+        this.tooltipHideTimer = null;
+      }
+      this.tooltipDragging = true;
+      const rect = el.getBoundingClientRect();
+      const offsetX = e.clientX - rect.left;
+      const offsetY = e.clientY - rect.top;
+      el.addClass('is-dragging');
+      const onMove = (ev: MouseEvent) => {
+        if (!this.tooltipEl) return;
+        const w = this.tooltipEl.offsetWidth;
+        const h = this.tooltipEl.offsetHeight;
+        const left = Math.min(Math.max(8, ev.clientX - offsetX), Math.max(8, window.innerWidth - w - 8));
+        const top = Math.min(Math.max(8, ev.clientY - offsetY), Math.max(8, window.innerHeight - h - 8));
+        this.tooltipEl.setCssStyles({ left: `${left}px`, top: `${top}px` });
+      };
+      const onUp = () => {
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        this.tooltipDragging = false;
+        el.removeClass('is-dragging');
+      };
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
   }
 
   /** 延迟隐藏 tooltip（给用户时间移到 tooltip 上点击"展开全文"） */
@@ -820,6 +918,8 @@ export class MarkdownPatcher {
       clearTimeout(this.tooltipHideTimer);
       this.tooltipHideTimer = null;
     }
+    this.tooltipAnchorRect = null;
+    this.tooltipDragging = false;
     if (this.tooltipEl) {
       this.tooltipEl.removeClass('is-visible');
       setTimeout(() => {
@@ -956,17 +1056,24 @@ export class MarkdownPatcher {
     const card = document.body.createDiv('fleur-ann-mcard');
     this.mAnnCard = card;
 
-    // 带批注内容 → 展示内容（120 字截断 + 展开切换，与桌面 tooltip 同策略）
+    // 带批注内容 → 展示内容（120 字截断 + 展开切换，与桌面 tooltip 同策略）；
+    // AI 批注带 commentMd → 按 Markdown 渲染，限高滚动即可，无需展开切换
     const comment = ann.comment ? stripMarkdown(ann.comment) : '';
     if (comment) {
-      card.dataset['comment'] = comment;
-      const MAX_CHARS = 120;
-      const isLong = comment.length > MAX_CHARS;
       const textEl = card.createDiv('fleur-ann-mcard-text');
-      textEl.setText(isLong ? comment.slice(0, MAX_CHARS) + '...' : comment);
-      if (isLong) {
-        // 展开/收起交互在 onClick 捕获路径处理（真机 target 级监听不可靠）
-        card.createDiv('fleur-ann-mcard-toggle').setText('展开全文 ›');
+      if (ann.commentMd) {
+        textEl.addClass('fleur-md');
+        MarkdownRenderer.renderMarkdown(ann.commentMd, textEl, '', this.plugin as any)
+          .catch(() => { textEl.setText(comment); });
+      } else {
+        card.dataset['comment'] = comment;
+        const MAX_CHARS = 120;
+        const isLong = comment.length > MAX_CHARS;
+        textEl.setText(isLong ? comment.slice(0, MAX_CHARS) + '...' : comment);
+        if (isLong) {
+          // 展开/收起交互在 onClick 捕获路径处理（真机 target 级监听不可靠）
+          card.createDiv('fleur-ann-mcard-toggle').setText('展开全文 ›');
+        }
       }
     }
 
@@ -1243,7 +1350,7 @@ export class MarkdownPatcher {
     modal.open();
   }
 
-  private async saveComment(selection: string, comment: string, editor: Editor | null, inReadingMode: boolean, occurrence = 0) {
+  private async saveComment(selection: string, comment: string, editor: Editor | null, inReadingMode: boolean, occurrence = 0, commentMd?: string) {
     const file = this.plugin.app.workspace.getActiveFile();
     if (!file) return;
 
@@ -1256,14 +1363,19 @@ export class MarkdownPatcher {
       const updated = findAndReplace(content, selection, wrapComment, occurrence);
       if (updated) {
         await this.plugin.app.vault.modify(file, updated);
-        // 刷新视图，保持在阅读模式
+        // 刷新视图，保持在阅读模式。仅在视图当前就是阅读模式时强制重载；
+        // Live Preview / 源码模式的外部修改会由编辑器实时应用，
+        // 强制 setViewState('preview') 会把用户从 Live Preview 拽进阅读模式
         const leaves = this.plugin.app.workspace.getLeavesOfType('markdown');
         const leaf = leaves.find(l => (l.view as any)?.file?.path === file.path);
-        leaf?.setViewState({
-          type: 'markdown',
-          state: { file: file.path, mode: 'preview' }
-        });
-        this.clearDomSelection();
+        if ((leaf?.view as MarkdownView | undefined)?.getMode() === 'preview') {
+          leaf!.setViewState({
+            type: 'markdown',
+            state: { file: file.path, mode: 'preview' }
+          });
+          // 阅读模式重载后选区还挂在旧 range 上，会把新 mark 糊成灰底
+          this.clearDomSelection();
+        }
       } else {
         new Notice('FleurAnnotation：未能在原文中定位所选文本，未添加批注');
         return;
@@ -1279,6 +1391,7 @@ export class MarkdownPatcher {
       text: selection,
       color: '#FFC107',
       comment: comment,
+      commentMd,
       line: this.computeLine(content, selection, editor, occurrence),
       occurrence,
       createdAt: Date.now(),
@@ -1785,14 +1898,35 @@ export class MarkdownPatcher {
   //  AI 功能
   // ═══════════════════════════════════════════
 
-  private askAIExplain(text: string, anchorX?: number, anchorY?: number) {
-    const panel = new AIChatPanel(this.plugin, text, 'explain');
+  private askAIExplain(text: string, anchorX?: number, anchorY?: number, occurrence = 0) {
+    const panel = new AIChatPanel(this.plugin, text, 'explain', occurrence);
     panel.open(anchorX, anchorY);
   }
 
-  private askAITranslate(text: string, anchorX?: number, anchorY?: number) {
-    const panel = new AIChatPanel(this.plugin, text, 'translate');
+  private askAITranslate(text: string, anchorX?: number, anchorY?: number, occurrence = 0) {
+    const panel = new AIChatPanel(this.plugin, text, 'translate', occurrence);
     panel.open(anchorX, anchorY);
+  }
+
+  /**
+   * 编辑器（Live Preview / 源码模式）内统计选中文本是同文本的第几处出现（0-based）。
+   * 以光标起点（= 选区起点）之前的文本为界数完整出现次数；探测失败返回 0。
+   * AI 面板「写入批注」靠它把 ==包裹== 落到用户所选的那一处，而不是全文第一处。
+   */
+  private editorOccurrence(editor: Editor, selection: string): number {
+    try {
+      if (!selection) return 0;
+      const before = editor.getRange({ line: 0, ch: 0 }, editor.getCursor('from'));
+      let count = 0;
+      let idx = before.indexOf(selection);
+      while (idx !== -1) {
+        count++;
+        idx = before.indexOf(selection, idx + 1);
+      }
+      return count;
+    } catch {
+      return 0;
+    }
   }
 
   // ═══════════════════════════════════════════
@@ -1897,13 +2031,15 @@ export class MarkdownPatcher {
    * - 没有对应批注 → 走现有「添加批注」逻辑新建（==文本==%% 批注 %%）
    * @returns 是否写入成功
    */
-  async writeAIAnnotation(selectedText: string, aiContent: string): Promise<boolean> {
+  async writeAIAnnotation(selectedText: string, aiContent: string, occurrence = 0): Promise<boolean> {
     const file = this.plugin.app.workspace.getActiveFile();
     if (!file) {
       new Notice('请先打开一个笔记');
       return false;
     }
 
+    // 展示用原始 Markdown（commentMd）；文件内 %%…%% 标记用剥离后的单行纯文本（comment）
+    const md = (aiContent || '').trim();
     const comment = stripMarkdown(aiContent || '').trim();
     if (!comment) {
       new Notice('AI 内容为空，无法写入批注');
@@ -1914,10 +2050,18 @@ export class MarkdownPatcher {
     const target = norm(selectedText);
 
     const data = await this.plugin.store.load(file.path);
-    const ann = data.annotations.find(a => {
-      const t = norm(a.text || '');
-      return t && (t === target || t.includes(target) || target.includes(t));
-    });
+    // 匹配既有批注：精确相等优先；包含关系仅在长度相近时采信 ——
+    // 否则短词会被「包含该词的长句旧批注」劫持（词被 AI 解释后批注嫁接到长句上，
+    // 词本身永远不被 ==包裹==，表现为侧边栏有批注而原文无高亮无气泡）
+    const normOf = (a: Annotation) => norm(a.text || '');
+    const ann =
+      data.annotations.find(a => target && normOf(a) === target) ??
+      data.annotations.find(a => {
+        const t = normOf(a);
+        if (!t || !target || t === target) return false;
+        if (!t.includes(target) && !target.includes(t)) return false;
+        return Math.min(t.length, target.length) / Math.max(t.length, target.length) >= 0.5;
+      });
 
     if (ann) {
       // 更新现有批注：文件内的旧 %%…%% 标记替换为新的
@@ -1948,6 +2092,7 @@ export class MarkdownPatcher {
       }
 
       ann.comment = comment;
+      ann.commentMd = md;
       await this.plugin.store.updateAnnotation(file.path, ann);
 
       this.plugin.refreshSidebar();
@@ -1956,8 +2101,10 @@ export class MarkdownPatcher {
       return true;
     }
 
-    // 没有对应批注 → 新建（与「添加批注」一致：高亮 + 内联批注）
-    await this.saveComment(selectedText, comment, null, true);
+    // 没有对应批注 → 新建（与「添加批注」一致：高亮 + 内联批注）；
+    // occurrence 由 AI 面板带上（打开面板时的选区是同文本第几处），
+    // 否则重复字词的 ==包裹== 会落到全文第一处，用户所选处无高亮无气泡
+    await this.saveComment(selectedText, comment, null, true, occurrence, md);
     return true;
   }
 

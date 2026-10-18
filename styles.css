@@ -695,6 +695,34 @@ body.fleur-modal-dragging * {
 
 .fleur-tooltip-text {
   word-break: break-word;
+  /* 展开全文后内容可能极长（AI 批注）：限高滚动，不撑满整个窗口 */
+  max-height: min(52vh, 460px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* ── 批注窗顶部拖拽手柄：按住拖动整个窗口 ── */
+.fleur-tooltip-drag-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 14px;
+  margin: -4px -10px 4px;
+  border-radius: 4px;
+  color: var(--text-faint);
+  cursor: grab;
+  touch-action: none;
+}
+.fleur-tooltip-drag-handle:hover {
+  color: var(--text-muted);
+  background: var(--background-modifier-hover);
+}
+.fleur-tooltip-drag-handle:active {
+  cursor: grabbing;
+}
+.fleur-annotation-tooltip.is-dragging {
+  transition: none;
+  user-select: none;
 }
 
 .fleur-tooltip-toggle-hint {
@@ -762,6 +790,85 @@ body.fleur-modal-dragging * {
   font-size: 14px !important;
   margin: 6px 0 !important;
   padding: 6px 12px !important;
+}
+
+/* ══════════════════════════════════════════════
+   批注内容 Markdown 渲染（AI 写入批注的 commentMd）：
+   侧边栏批注区 / hover 气泡 / 移动端动作卡共用
+   ══════════════════════════════════════════════ */
+.fleur-md h1,
+.fleur-md h2,
+.fleur-md h3,
+.fleur-md h4,
+.fleur-md h5,
+.fleur-md h6 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 8px 0 4px;
+  line-height: 1.5;
+}
+
+.fleur-md p {
+  margin: 3px 0;
+  line-height: 1.6;
+}
+
+.fleur-md ul,
+.fleur-md ol {
+  margin: 3px 0;
+  padding-left: 18px;
+  line-height: 1.6;
+}
+
+.fleur-md li {
+  margin: 2px 0;
+}
+
+.fleur-md blockquote {
+  margin: 4px 0;
+  padding: 2px 10px;
+  border-left: 2px solid var(--background-modifier-border);
+  color: var(--text-muted);
+}
+
+.fleur-md code {
+  font-size: 12px;
+  background: var(--background-primary);
+  padding: 0 3px;
+  border-radius: 3px;
+}
+
+.fleur-md pre {
+  font-size: 12px;
+  padding: 6px 8px;
+  overflow-x: auto;
+}
+
+.fleur-md table {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.fleur-md th,
+.fleur-md td {
+  border: 1px solid var(--background-modifier-border);
+  padding: 3px 6px;
+}
+
+.fleur-md hr {
+  border: none;
+  border-top: 1px solid var(--background-modifier-border);
+  margin: 6px 0;
+}
+
+/* Markdown 渲染时不用 line-clamp（块级子元素下失效），改限高滚动 */
+.fleur-comment-display.fleur-md {
+  display: block;
+  -webkit-line-clamp: unset;
+  -webkit-box-orient: unset;
+  max-height: 300px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* ══════════════════════════════════════════════
@@ -1150,6 +1257,10 @@ body.is-mobile .fleur-ann-mcard-text {
   white-space: pre-wrap;
   word-break: break-word;
   margin-bottom: 6px;
+  /* 展开全文时限高滚动，卡片不撑满整屏 */
+  max-height: 45vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 body.is-mobile .fleur-ann-mcard-toggle {
   font-size: 12px;

@@ -14,6 +14,55 @@ import type { ReadingSelectionAnchor } from './editor';
 /** 气泡注入的节流间隔（ms）：连续 DOM 变更下最多这么频繁地注入一次 */
 const INJECT_THROTTLE_MS = 300;
 
+/** 移动端选区锚点（视口坐标），用于把工具条放在选中文本近旁 */
+export interface MobileBarAnchor {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+/**
+ * 计算移动端选区工具条的落位：
+ * - 默认放在选区**下方**（多数移动端系统选区菜单浮在选区上方，避开重叠），下方放不下时翻到上方；
+ * - 左右按选区水平中心对齐并钳制在视口内；
+ * - 上下带安全区余量；两侧都放不下时选空间更大的一侧并钳制；
+ * - 无选区几何 / 尚未量到尺寸时返回 top=null（由 CSS 底部居中兜底）。
+ */
+export function computeMobileBarPlacement(
+  anchor: MobileBarAnchor | null,
+  barW: number,
+  barH: number,
+  viewportW: number,
+  viewportH: number,
+  safeTop = 0,
+  safeBottom = 0,
+): { left: number; top: number | null } {
+  const marginX = 8;
+  const marginTop = 8 + Math.max(0, safeTop);
+  const marginBottom = 8 + Math.max(0, safeBottom);
+  const gap = 10;
+  const rawLeft = anchor ? anchor.left + (anchor.right - anchor.left) / 2 - barW / 2 : (viewportW - barW) / 2;
+  const left = Math.min(Math.max(marginX, rawLeft), Math.max(marginX, viewportW - barW - marginX));
+  if (!anchor || !barW || !barH) return { left, top: null };
+  const topLimit = marginTop;
+  const bottomLimit = viewportH - marginBottom;
+  const aboveTop = anchor.top - gap - barH;
+  const belowTop = anchor.bottom + gap;
+  let top: number;
+  if (belowTop + barH <= bottomLimit) {
+    top = belowTop;
+  } else if (aboveTop >= topLimit) {
+    top = aboveTop;
+  } else {
+    const spaceAbove = anchor.top - topLimit;
+    const spaceBelow = bottomLimit - anchor.bottom;
+    top = spaceAbove >= spaceBelow ? topLimit : Math.max(topLimit, bottomLimit - barH);
+  }
+  top = Math.min(Math.max(topLimit, top), Math.max(topLimit, bottomLimit - barH));
+  return { left, top };
+}
+
 // ═══════════════════════════════════════════
 //  定位辅助：文本归一化 / 多级匹配 / 滚动容器
 // ═══════════════════════════════════════════
@@ -268,6 +317,8 @@ export class MarkdownPatcher {
   /** 快照选区在阅读模式下是同文本的第几处（0-based），供创建/删除闭环定位 */
   private mSelOccurrence = 0;
   private mSelBar: HTMLElement | null = null;
+  /** 选区锚点（视口坐标）：选区稳定时快照，点按按钮后选区塌缩也能用来摆放/定位 */
+  private mSelAnchorRect: MobileBarAnchor | null = null;
 
   constructor(private plugin: FleurAnnotationPlugin) {}
 
@@ -590,12 +641,77 @@ export class MarkdownPatcher {
     this.mSelOccurrence = getReadingModeOccurrence(text);
     this.lastReadingAnchor = getReadingModeAnchor();
     this.lastReadingAnchorText = text;
-    // 防闪烁：工具条已在显示（selectionchange 连发）→ 仅刷新快照，不拆建
-    if (this.mSelBar) return;
+    // 选区几何同样在存活时快照（用于工具条贴近选区）
+    this.mSelAnchorRect = this.measureSelectionRect(sel!);
+    // 防闪烁：工具条已在显示（selectionchange 连发）→ 只刷新快照与落位，不拆建
+    if (this.mSelBar) {
+      this.positionMobileSelectionBar(this.mSelBar);
+      return;
+    }
     this.showMobileSelectionBar();
   }
 
-  /** 底部工具条：只放系统菜单没有的能力（高亮/划线/批注/AI），不放复制——对齐 fleurEpub 决策① */
+  /** 取当前选区在视口内的包围矩形（多行取并集）；取不到返回 null */
+  private measureSelectionRect(sel: Selection): MobileBarAnchor | null {
+    try {
+      if (sel.rangeCount <= 0) return null;
+      const range = sel.getRangeAt(0);
+      let left = Infinity;
+      let top = Infinity;
+      let right = -Infinity;
+      let bottom = -Infinity;
+      for (const r of Array.from(range.getClientRects())) {
+        if (r.width <= 0 && r.height <= 0) continue;
+        left = Math.min(left, r.left);
+        top = Math.min(top, r.top);
+        right = Math.max(right, r.right);
+        bottom = Math.max(bottom, r.bottom);
+      }
+      if (!Number.isFinite(left) || !Number.isFinite(top)) {
+        const r = range.getBoundingClientRect();
+        if (r.width <= 0 && r.height <= 0) return null;
+        return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+      }
+      return { left, top, right, bottom };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 读取 Obsidian 移动端安全区变量（取不到按 0 处理，避免依赖 env() 的 JS 解析） */
+  private mobileSafeInsets(): { top: number; bottom: number } {
+    try {
+      const cs = getComputedStyle(document.body);
+      const parse = (name: string): number => {
+        const n = parseFloat(cs.getPropertyValue(name));
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      };
+      return { top: parse('--safe-area-inset-top'), bottom: parse('--safe-area-inset-bottom') };
+    } catch {
+      return { top: 0, bottom: 0 };
+    }
+  }
+
+  /** 按选区锚点摆放工具条：贴近选区下方/上方；无几何信息时回退 CSS 底部居中 */
+  private positionMobileSelectionBar(bar: HTMLElement): void {
+    const insets = this.mobileSafeInsets();
+    const pos = computeMobileBarPlacement(
+      this.mSelAnchorRect,
+      bar.offsetWidth,
+      bar.offsetHeight,
+      window.innerWidth,
+      window.innerHeight,
+      insets.top,
+      insets.bottom,
+    );
+    if (pos.top === null) {
+      bar.setCssStyles({ left: `${pos.left}px`, right: 'auto', top: '', bottom: '', visibility: '' });
+    } else {
+      bar.setCssStyles({ left: `${pos.left}px`, right: 'auto', top: `${pos.top}px`, bottom: 'auto', visibility: '' });
+    }
+  }
+
+  /** 选区近旁工具条：只放系统菜单没有的能力（高亮/划线/批注/AI），不放复制——对齐 fleurEpub 决策① */
   private showMobileSelectionBar() {
     this.hideMobileSelectionBar();
     const bar = document.body.createDiv('fleur-mselbar');
@@ -667,13 +783,7 @@ export class MarkdownPatcher {
     // 两次 rAF：首帧字号未落定时量到的宽度偏大，落位会算歪（对齐 fleurEpub）
     const place = () => {
       if (this.mSelBar !== bar) return;
-      const bw = bar.offsetWidth;
-      const left = Math.max(8, (window.innerWidth - bw) / 2);
-      bar.setCssStyles({
-        left: `${left}px`,
-        right: 'auto',
-        visibility: '',
-      });
+      this.positionMobileSelectionBar(bar);
     };
     window.requestAnimationFrame(() => window.requestAnimationFrame(place));
   }

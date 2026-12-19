@@ -1195,8 +1195,8 @@ body.is-mobile .fleur-msg-action-btn {
   padding: 6px 12px;
 }
 
-/* ── 移动端选区工具条（对齐 fleurEpub mselbar：底部居中、拇指可达，
-      与 iOS 原生选择菜单天然错开——iOS 菜单浮在选段上方）── */
+/* ── 移动端选区工具条（贴近选中文本：JS 按选区矩形优先落于选区下方，放不下翻到上方，
+      并钳制在视口与安全区内；仅有 JS 未拿到选区几何时回退到底部居中兜底）── */
 body.is-mobile .fleur-mselbar {
   position: fixed;
   bottom: calc(18px + env(safe-area-inset-bottom, 0px));
@@ -1204,7 +1204,9 @@ body.is-mobile .fleur-mselbar {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  max-width: calc(100vw - 16px);
   padding: 6px 10px;
+  box-sizing: border-box;
   border-radius: 999px;
   background-color: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);

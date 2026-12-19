@@ -1,4 +1,5 @@
 // AI 服务层 - 流式 API 调用
+import { requestUrl } from 'obsidian';
 import type FleurAnnotationPlugin from './main';
 
 /**
@@ -91,6 +92,64 @@ export function validateBaseUrl(raw: string | undefined | null): BaseUrlCheck {
 }
 
 
+/** 去掉粘贴/输入时夹带的首尾空白与换行（移动端剪贴板常见），避免拼出非法 Authorization 头 */
+export function normalizeApiKey(raw: string | undefined | null): string {
+  return (raw ?? '').trim();
+}
+
+/** 从一行 SSE data 的 JSON 中提取正文增量（兼容 delta / message / text 三种形态） */
+function contentFromSseJson(json: unknown): string {
+  const choice = (json as { choices?: Array<Record<string, unknown>> } | null)?.choices?.[0];
+  if (!choice) return '';
+  const delta = choice.delta as { content?: unknown } | undefined;
+  const message = choice.message as { content?: unknown } | undefined;
+  for (const c of [delta?.content, message?.content, choice.text]) {
+    if (typeof c === 'string' && c) return c;
+  }
+  return '';
+}
+
+/** 从整段响应文本提取正文：兼容 SSE 文本与普通 JSON（服务端忽略 stream 参数时） */
+export function extractResponseText(text: string): string {
+  let out = '';
+  let parsedAny = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    try {
+      const content = contentFromSseJson(JSON.parse(data));
+      if (content) { out += content; parsedAny = true; }
+    } catch { /* 忽略单行解析失败 */ }
+  }
+  if (parsedAny) return out;
+  try {
+    const json = JSON.parse(text) as { choices?: Array<Record<string, unknown>>; error?: { message?: string } };
+    const choice = json.choices?.[0];
+    const message = choice?.message as { content?: unknown } | undefined;
+    const delta = choice?.delta as { content?: unknown } | undefined;
+    for (const c of [message?.content, delta?.content, choice?.text]) {
+      if (typeof c === 'string' && c) return c;
+    }
+    if (typeof json.error?.message === 'string') return '';
+  } catch { /* 非 JSON */ }
+  return '';
+}
+
+/** 把浏览器模糊的网络错误翻译成可读中文，便于移动端排查 */
+export function describeNetworkError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  switch (raw) {
+    case 'Failed to fetch':
+    case 'Load failed':
+    case 'NetworkError when attempting to fetch resource.':
+      return '无法建立连接（可能被同源策略拦截或网络不可达）';
+    default:
+      return raw || '未知错误';
+  }
+}
+
 export class AIService {
   private plugin: FleurAnnotationPlugin;
 
@@ -105,10 +164,15 @@ export class AIService {
     onError?: (error: string) => void,
     signal?: AbortSignal
   ): Promise<void> {
-    const { baseUrl, apiKey, model, temperature, maxTokens, topP, aiProvider, aiWebSearch } = this.plugin.settings;
+    const { baseUrl, model, temperature, maxTokens, topP, aiProvider, aiWebSearch } = this.plugin.settings;
+    const apiKey = normalizeApiKey(this.plugin.settings.apiKey);
 
     if (!baseUrl || !apiKey) {
-      onError?.('请先配置 API 地址和密钥');
+      onError?.(
+        !apiKey
+          ? '未配置 API Key：请在 设置 → FleurAnnotation → AI 配置 中填写（从其他设备同步来的系统钥匙串不会跨设备）'
+          : '请先配置 API 地址',
+      );
       return;
     }
 
@@ -134,76 +198,133 @@ export class AIService {
           ? { tools: [{ type: 'web_search', web_search: { enable: true } }] }
           : {};
 
+    const payloadObj = {
+      model,
+      messages,
+      stream: true,
+      temperature,
+      max_tokens: maxTokens,
+      top_p: topP,
+      ...webSearchBody,
+    };
+    const headers = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${apiKey}`,
+    };
+
+    let emitted = false;
+    const emit = (chunk: string) => {
+      if (!chunk) return;
+      emitted = true;
+      onChunk(chunk);
+    };
+
+    // ── 通道 1：原生 fetch（支持逐字流式；桌面端与允许 CORS 的移动端走这里）──
+    let networkError = '';
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`
-        },
-        body: JSON.stringify({
-          model,
-          messages,
-          stream: true,
-          temperature,
-          max_tokens: maxTokens,
-          top_p: topP,
-          ...webSearchBody,
-        }),
+        headers,
+        body: JSON.stringify(payloadObj),
         signal
       });
 
       if (!response.ok) {
-        const errorText = await response.text();
+        const errorText = await response.text().catch(() => '');
         onError?.(`API 请求失败 (${response.status}): ${errorText}`);
         return;
       }
 
       if (!response.body) {
-        onError?.('响应体为空');
-        return;
-      }
+        // 部分 WebView 不支持 response.body 流：落到下面的 requestUrl 兜底
+        networkError = '当前环境不支持读取流式响应';
+      } else {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-
-          const data = trimmed.slice(6);
-          if (data === '[DONE]') {
-            onDone?.();
+        while (true) {
+          if (signal?.aborted) {
+            void reader.cancel().catch(() => {});
             return;
           }
+          const { done, value } = await reader.read();
+          if (done) break;
 
-          try {
-            const json = JSON.parse(data);
-            const content = json.choices?.[0]?.delta?.content;
-            if (content) {
-              onChunk(content);
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || !trimmed.startsWith('data:')) continue;
+
+            const data = trimmed.slice(5).trim();
+            if (data === '[DONE]') {
+              onDone?.();
+              return;
             }
-          } catch {
-            // 忽略 JSON 解析错误
+
+            try {
+              const json = JSON.parse(data);
+              const content = contentFromSseJson(json);
+              if (content) emit(content);
+            } catch {
+              // 忽略 JSON 解析错误
+            }
           }
         }
-      }
 
-      onDone?.();
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
-        return; // 用户取消，不报错
+        if (signal?.aborted) return;
+        onDone?.();
+        return;
       }
-      onError?.(error instanceof Error ? error.message : '未知错误');
+    } catch (error) {
+      if (signal?.aborted) return; // 用户主动取消，不报错
+      if (emitted) {
+        // 已经输出过内容，不能换通道重放
+        onError?.(describeNetworkError(error));
+        return;
+      }
+      // 注意：不能仅凭 error.name==='AbortError' 就当成用户取消——
+      // 部分移动端 WebView 的网络失败也会抛 AbortError，那样会静默吞掉而不走 requestUrl 兜底
+      networkError = describeNetworkError(error);
+    }
+
+    // ── 通道 2：Obsidian requestUrl 兜底（走宿主网络栈，不受 WebView CORS 限制；
+    //    不支持流式，整段拿到后一次解析。移动端原生 fetch 被拦时靠它保证可用）──
+    if (signal?.aborted) return;
+    try {
+      const resp = await requestUrl({
+        url: endpoint,
+        method: 'POST',
+        headers,
+        // 关闭流式，让服务端直接返回整段 JSON，requestUrl 一次性拿完
+        body: JSON.stringify({ ...payloadObj, stream: false }),
+        throw: false,
+      });
+      if (signal?.aborted) return;
+      const text = String(resp.text ?? '');
+      if (resp.status < 200 || resp.status >= 300) {
+        onError?.(`API 请求失败 (${resp.status}): ${text.slice(0, 600)}`);
+        return;
+      }
+      const content = extractResponseText(text);
+      if (!content) {
+        // 200 但无正文：尝试把服务端错误信息带出来，否则给出明确空响应提示
+        let detail = '';
+        try {
+          const parsed = JSON.parse(text) as { error?: { message?: string } };
+          detail = typeof parsed.error?.message === 'string' ? parsed.error.message : '';
+        } catch { /* ignore */ }
+        onError?.(detail ? `API 返回错误：${detail}` : '响应内容为空');
+        return;
+      }
+      emit(content);
+      onDone?.();
+    } catch (fallbackError) {
+      if (signal?.aborted) return;
+      onError?.(networkError ? `网络请求失败：${networkError}` : describeNetworkError(fallbackError));
     }
   }
 }

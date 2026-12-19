@@ -532,10 +532,11 @@ export default class FleurAnnotationPlugin extends Plugin {
     return { hostChanged };
   }
 
-  /** 用户亲手录入密钥：此刻起它被认定属于当前主机。 */
+  /** 用户亲手录入密钥：此刻起它被认定属于当前主机（去掉首尾空白/换行，避免粘贴带入非法请求头）。 */
   async setApiKey(value: string): Promise<void> {
-    this.settings.apiKey = value;
-    this.keyHost = value ? hostSlugOf(this.settings.baseUrl) : null;
+    const trimmed = (value ?? '').trim();
+    this.settings.apiKey = trimmed;
+    this.keyHost = trimmed ? hostSlugOf(this.settings.baseUrl) : null;
     await this.saveSettings();
   }
 

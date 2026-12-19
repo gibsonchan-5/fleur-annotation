@@ -1,7 +1,7 @@
-import { App, PluginSettingTab, Setting, DropdownComponent, Notice } from 'obsidian';
+import { App, PluginSettingTab, Setting, DropdownComponent, Notice, requestUrl } from 'obsidian';
 import type FleurAnnotationPlugin from './main';
 import { getFleurDictBridge } from './dict-bridge';
-import { webSearchMode, validateBaseUrl } from './ai-service';
+import { webSearchMode, validateBaseUrl, normalizeApiKey } from './ai-service';
 import { WordbookManagerModal } from './wordbook-manager-modal';
 import {
   PROMPT_PRESETS,
@@ -425,7 +425,8 @@ export class FleurSettingTab extends PluginSettingTab {
           btn.setButtonText('测试中...');
           btn.setDisabled(true);
           try {
-            const { baseUrl, apiKey, model } = this.plugin.settings;
+            const { baseUrl, model } = this.plugin.settings;
+            const apiKey = normalizeApiKey(this.plugin.settings.apiKey);
             // 这个按钮也会带上 Bearer 密钥出网，所以必须走与 streamChat 同一套校验，
             // 否则「测试连接」就成了绕过 Base URL 防护的旁路。
             const guard = validateBaseUrl(baseUrl);
@@ -440,7 +441,21 @@ export class FleurSettingTab extends PluginSettingTab {
               }, 3000);
               return;
             }
-            const response = await fetch(`${guard.url}/chat/completions`, {
+            if (!apiKey) {
+              btn.setButtonText('✗ 未填密钥');
+              btn.buttonEl.addClass('fleur-test-error');
+              new Notice('FleurAnnotation：请先填写 API Key（从其他设备同步来的系统钥匙串不会跨设备，需要在当前设备重新输入）', 5000);
+              setTimeout(() => {
+                btn.setButtonText('测试');
+                btn.setDisabled(false);
+                btn.buttonEl.removeClass('fleur-test-error');
+              }, 3000);
+              return;
+            }
+            // 走 Obsidian requestUrl（宿主网络栈）：移动端 WebView 的原生 fetch 可能被同源策略/interop 拦下，
+            // requestUrl 不受 CORS 限制，且能拿到真实状态码与错误体，便于定位是网络还是密钥/模型问题。
+            const response = await requestUrl({
+              url: `${guard.url}/chat/completions`,
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -450,19 +465,29 @@ export class FleurSettingTab extends PluginSettingTab {
                 model,
                 messages: [{ role: 'user', content: 'hi' }],
                 max_tokens: 5,
+                stream: false,
               }),
+              throw: false,
             });
-            if (response.ok) {
+            if (response.status >= 200 && response.status < 300) {
               btn.setButtonText('✓ 连接成功');
               btn.buttonEl.addClass('fleur-test-success');
             } else {
-              const body = await response.text();
+              const body = String(response.text ?? '');
+              let detail = body;
+              try {
+                const parsed = JSON.parse(body) as { error?: { message?: string }; message?: string };
+                detail = parsed.error?.message || parsed.message || body;
+              } catch { /* 保留原始文本 */ }
+              const suffix = detail ? `：${detail.slice(0, 160)}` : '';
               btn.setButtonText(`✗ 失败 (${response.status})`);
               btn.buttonEl.addClass('fleur-test-error');
+              new Notice(`FleurAnnotation：连接失败 (${response.status})${suffix}`, 6000);
             }
           } catch (e) {
             btn.setButtonText('✗ 网络错误');
             btn.buttonEl.addClass('fleur-test-error');
+            new Notice(`FleurAnnotation：网络错误：${e instanceof Error ? e.message : String(e)}`, 6000);
           }
           setTimeout(() => {
             btn.setButtonText('测试');

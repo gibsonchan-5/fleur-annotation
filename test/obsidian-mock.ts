@@ -98,6 +98,10 @@ export function getAllTags(_cache: any): Record<string, number> {
 	return {};
 }
 // 出网一律炸掉：与测试里 fetch 拦截同策略，避免无头跑测试时真打有道/DashScope
-export function requestUrl(_req: any): Promise<any> {
-	return Promise.reject(new Error('requestUrl blocked in headless test'));
+let requestUrlHandler: (req: any) => Promise<any> = () => Promise.reject(new Error('requestUrl blocked in headless test'));
+export function __setRequestUrlHandler(fn: ((req: any) => Promise<any>) | null): void {
+	requestUrlHandler = fn ?? (() => Promise.reject(new Error('requestUrl blocked in headless test')));
+}
+export function requestUrl(req: any): Promise<any> {
+	return requestUrlHandler(req);
 }

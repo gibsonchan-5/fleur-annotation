@@ -10,12 +10,12 @@ function assert(cond: boolean, name: string) {
   else { fail++; console.error(`  FAIL - ${name}`); }
 }
 
-// ① 核心案例：转义脚注括号（\mkts 2026-09-29 真实故障）
-const note = '晨光穿过旧仓库的高窗，落在改造后的社区图书角里，读者们在长桌两端各自翻书\\[1\\]，偶尔低声交谈几句。';
-const sel = '晨光穿过旧仓库的高窗，落在改造后的社区图书角里，读者们在长桌两端各自翻书[1]，偶尔低声交谈几句。';
+// ① 核心案例：转义脚注括号（剪藏/导入笔记的常见形态）
+const note = '这是一段用于测试转义脚注的示例文本\\[1\\]，前后各有占位句子。';
+const sel = '这是一段用于测试转义脚注的示例文本[1]，前后各有占位句子。';
 const r1 = findAndReplace(note, sel, (m) => `==${m}==`);
 assert(r1 !== null, '① 转义脚注 \\[1\\] 选区可匹配');
-assert(r1 !== null && r1.startsWith('==晨光穿过旧仓库') && r1.includes('翻书\\[1\\]') && r1.endsWith('=='), '① 包裹保留原始转义形式');
+assert(r1 !== null && r1.startsWith('==这是一段用于测试转义脚注') && r1.includes('示例文本\\[1\\]') && r1.endsWith('=='), '① 包裹保留原始转义形式');
 
 // ② 普通文本不受影响（精确匹配仍优先）
 const r2 = findAndReplace('前文，目标句子，后文', '目标句子', (m) => `==${m}==`);

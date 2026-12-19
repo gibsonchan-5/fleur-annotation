@@ -64,9 +64,11 @@ export function validateBaseUrl(raw: string | undefined | null): BaseUrlCheck {
   const host = parsed.hostname.toLowerCase();
 
   // 回环主机名精确匹配；IPv6 的 hostname 会带方括号（[::1]），一并覆盖
+  // 127.0.0.0/8 整段回环，但只认形如 127.x.x.x 的纯 IPv4 主机名：
+  // startsWith('127.') 会误放行 127.0.0.1.evil.com 这类外域主机名（DNS 可指向任意地址）
   const isLoopback =
-    host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1' ||
-    host.startsWith('127.');
+    host === 'localhost' || host === '[::1]' || host === '::1' ||
+    /^127(?:\.\d{1,3}){3}$/.test(host);
 
   if (protocol === 'https:') {
     // 放行

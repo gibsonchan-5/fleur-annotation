@@ -1,5 +1,5 @@
-import { ItemView, WorkspaceLeaf, Notice, MarkdownRenderer, Menu, TFile, MarkdownView, Platform, getAllTags } from 'obsidian';
-import { stripMarkdown } from './editor';
+import { App, Component, ItemView, WorkspaceLeaf, Notice, MarkdownRenderer, Menu, TFile, MarkdownView, Platform, getAllTags } from 'obsidian';
+import { stripMarkdown, toSingleLine } from './editor';
 import { resolveSystemPrompt } from './ai-prompts';
 import type FleurAnnotationPlugin from './main';
 import type { Annotation } from './types';
@@ -44,37 +44,43 @@ function escapeHtml(text: string): string {
 
 export const VIEW_TYPE_FLEUR_NOTE = 'fleur-annotation-sidebar';
 
-export class SidebarView extends ItemView {
+/**
+ * 批注列表的宿主契约：桌面端由 Obsidian 右栏 ItemView（SidebarView）提供宿主，
+ * 移动端由自绘右侧抽屉（MobileAnnotationPanel）提供宿主，两侧共用同一套
+ * 数据加载 / 排序 / 卡片渲染 / 原位编辑 / AI 批注 / 导出逻辑，保证双端体验一致。
+ */
+export interface AnnotationListHost {
+  app: App;
+  plugin: FleurAnnotationPlugin;
+  /** 列表挂载容器（每次 render 前会被清空） */
+  getContainer: () => HTMLElement | null;
+  /** Markdown 渲染的 Component 宿主（负责子组件清理） */
+  getComponent: () => Component;
+  /** 当前笔记路径 */
+  getFilePath: () => string;
+  /** 定位原文前回调（移动端用于先收起抽屉，露出笔记） */
+  onBeforeLocate?: () => void;
+  /** 标题栏右侧追加操作（移动端关闭按钮） */
+  renderHeaderActions?: (header: HTMLElement) => void;
+}
+
+export class AnnotationListController {
   private data: { annotations: Annotation[] } = { annotations: [] };
 
-  constructor(leaf: WorkspaceLeaf, private plugin: FleurAnnotationPlugin) {
-    super(leaf);
-  }
+  private refreshSeq = 0;
+  /** 上次加载的笔记路径（SidebarView 用它判断切笔记是否需要刷新） */
+  lastFilePath: string | null = null;
+  /** 活跃文件内容缓存（内文顺序排序用：同一段落多条批注按字符偏移排） */
+  private fileContent: string | null = null;
 
-  getViewType() { return VIEW_TYPE_FLEUR_NOTE; }
-  getDisplayText() { return this.app.workspace.getActiveFile()?.basename || '批注'; }
-  getIcon() { return 'feather'; }
+  constructor(private host: AnnotationListHost) {}
 
-  async onOpen() {
-    // 跟随当前笔记：切到另一篇笔记时自动刷新为该笔记的批注（此前不监听，
-    // 侧边栏停留在 onOpen 时的笔记上，移动端切笔记后表现为「批注没同步」）
-    this.registerEvent(
-      this.app.workspace.on('active-leaf-change', () => {
-        const file = this.app.workspace.getActiveFile();
-        if (!file || file.path === this.lastFilePath) return;
-        void this.refreshAnnotations();
-      })
-    );
-    await this.loadData();
-    this.renderUI();
-  }
+  private get app(): App { return this.host.app; }
+  private get plugin(): FleurAnnotationPlugin { return this.host.plugin; }
 
-  async onClose() {}
-
-  /** 刷新侧边栏（重新加载数据并渲染） */
+  /** 刷新列表（重新加载数据并渲染） */
   async refresh() { await this.loadData(); this.renderUI(); }
 
-  private refreshSeq = 0;
   async refreshAnnotations() {
     const seq = ++this.refreshSeq;
     // 删除操作可能触发了 view 重建，等一帧确保 DOM 就绪
@@ -82,14 +88,7 @@ export class SidebarView extends ItemView {
     await this.loadData();
     if (seq !== this.refreshSeq) return; // 期间又有新刷新，丢弃本次渲染（防快速切笔记乱序）
     this.renderUI();
-    // leaf tab 标题只在创建时求值，跟随当前笔记更新（eState.title 是官方刷新途径）
-    const file = this.app.workspace.getActiveFile();
-    if (file) this.leaf.setEphemeralState({ title: file.basename });
   }
-
-  private lastFilePath: string | null = null;
-  /** 活跃文件内容缓存（内文顺序排序用：同一段落多条批注按字符偏移排） */
-  private fileContent: string | null = null;
 
   private async loadData() {
     const file = this.app.workspace.getActiveFile();
@@ -122,7 +121,7 @@ export class SidebarView extends ItemView {
   // ════════════════════════════════════════════
 
   private renderUI() {
-    const container = this.contentEl;
+    const container = this.host.getContainer();
     if (!container) return;
     container.empty();
     container.addClass('fleur-sidebar');
@@ -139,6 +138,8 @@ export class SidebarView extends ItemView {
     makeIcon(exportBtn, 13, [['path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }], ['polyline', { points: '14 2 14 8 20 8' }], ['line', { x1: '12', y1: '18', x2: '12', y2: '12' }], ['polyline', { points: '9 15 12 18 15 15' }]]);
     exportBtn.createSpan({ text: ' 导出笔记' });
     exportBtn.addEventListener('click', () => this.exportAllNotes());
+    // 移动端抽屉在标题栏右侧追加关闭按钮（桌面端无此回调，DOM 与原先一致）
+    this.host.renderHeaderActions?.(header);
 
     // 内容区
     const body = container.createDiv();
@@ -236,7 +237,7 @@ export class SidebarView extends ItemView {
     // 单击 → 定位到原文（与批注区一致；此前单击被「展开/收起」占用，导致点文字区无法定位）
     textEl.addEventListener('click', (e) => {
       e.stopPropagation();
-      void this.plugin.patcher.revealAnnotation(ann);
+      this.locate(ann);
     });
     // 双击 → 展开/收起
     textEl.addEventListener('dblclick', (e) => {
@@ -248,7 +249,7 @@ export class SidebarView extends ItemView {
     // 卡片主体点击 → 定位到原文（对齐 FleurPDF 的定位能力）
     // 引文区、批注区、操作按钮自行处理点击并 stopPropagation，避免重复触发
     main.addEventListener('click', () => {
-      void this.plugin.patcher.revealAnnotation(ann);
+      this.locate(ann);
     });
 
     // 卡片右上角操作图标（定位/AI/编辑/删除）
@@ -262,7 +263,7 @@ export class SidebarView extends ItemView {
     makeIcon(locateBtn, 13, [['path', { d: 'M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z' }], ['circle', { cx: '12', cy: '10', r: '3' }]]);
     locateBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      void this.plugin.patcher.revealAnnotation(ann);
+      this.locate(ann);
     });
 
     // AI 生成批注按钮
@@ -329,7 +330,7 @@ export class SidebarView extends ItemView {
     const isMd = !!ann.commentMd;
     if (isMd) {
       display.addClass('fleur-md');
-      MarkdownRenderer.renderMarkdown(ann.commentMd!, display, this.getFilePath(), this)
+      MarkdownRenderer.renderMarkdown(ann.commentMd!, display, this.getFilePath(), this.host.getComponent())
         .catch(() => { display.textContent = commentText; });
     } else {
       display.textContent = commentText;
@@ -352,7 +353,7 @@ export class SidebarView extends ItemView {
     // 单击 → 定位到原文（此前单击被「展开/收起」占用，导致点批注区无法定位）
     display.addEventListener('click', (e) => {
       e.stopPropagation();
-      void this.plugin.patcher.revealAnnotation(ann);
+      this.locate(ann);
     });
 
     // 双击原位编辑
@@ -414,7 +415,8 @@ export class SidebarView extends ItemView {
     });
 
     const doSave = async () => {
-      ann.comment = textarea.value.trim();
+      // 单行契约：文件内 %%…%% 标记不能跨行，落盘前压平换行
+      ann.comment = toSingleLine(textarea.value);
       // 手工编辑后内容以纯文本为准，原始 Markdown 不再有效
       ann.commentMd = undefined;
       if (ann.comment) {
@@ -622,7 +624,13 @@ export class SidebarView extends ItemView {
   }
 
   private getFilePath(): string {
-    return this.app.workspace.getActiveFile()?.path || '';
+    return this.host.getFilePath();
+  }
+
+  /** 定位到原文：移动端先收起抽屉再滚动定位，桌面端直接定位 */
+  private locate(ann: Annotation) {
+    this.host.onBeforeLocate?.();
+    void this.plugin.patcher.revealAnnotation(ann);
   }
 
   /** 把批注数据同步写入 markdown 文件，确保 DOM 中有对应的标记元素 */
@@ -655,8 +663,10 @@ export class SidebarView extends ItemView {
       marker = wrapped;
     } else if (ann.type === 'comment') {
       if (ann.comment) {
-        const commentMarker = `%% ${ann.comment} %%`;
-        if (content.includes(commentMarker) || content.includes(`%%${ann.comment}%%`)) {
+        // 单行契约兜底：历史数据或新链路漏归一时，写文件的标记也保证单行
+        const comment = toSingleLine(ann.comment);
+        const commentMarker = `%% ${comment} %%`;
+        if (content.includes(commentMarker) || content.includes(`%%${comment}%%`)) {
           await this.plugin.store.updateAnnotation(filePath, ann);
           return;
         }
@@ -694,5 +704,53 @@ export class SidebarView extends ItemView {
 
     // 延迟注入气泡
     setTimeout(() => this.plugin.patcher?.forceInject?.(), 600);
+  }
+}
+
+/**
+ * 桌面端右栏视图：仅负责 Obsidian ItemView 生命周期与标题栏，列表内容与
+ * 移动端抽屉共用 AnnotationListController。
+ */
+export class SidebarView extends ItemView {
+  private controller!: AnnotationListController;
+
+  constructor(leaf: WorkspaceLeaf, private plugin: FleurAnnotationPlugin) {
+    super(leaf);
+  }
+
+  getViewType() { return VIEW_TYPE_FLEUR_NOTE; }
+  getDisplayText() { return this.app.workspace.getActiveFile()?.basename || '批注'; }
+  getIcon() { return 'feather'; }
+
+  async onOpen() {
+    this.controller = new AnnotationListController({
+      app: this.app,
+      plugin: this.plugin,
+      getContainer: () => this.contentEl,
+      getComponent: () => this,
+      getFilePath: () => this.app.workspace.getActiveFile()?.path || '',
+    });
+    // 跟随当前笔记：切到另一篇笔记时自动刷新为该笔记的批注（此前不监听，
+    // 侧边栏停留在 onOpen 时的笔记上，移动端切笔记后表现为「批注没同步」）
+    this.registerEvent(
+      this.app.workspace.on('active-leaf-change', () => {
+        const file = this.app.workspace.getActiveFile();
+        if (!file || file.path === this.controller.lastFilePath) return;
+        void this.refreshAnnotations();
+      })
+    );
+    await this.controller.refresh();
+  }
+
+  async onClose() {}
+
+  /** 刷新侧边栏（重新加载数据并渲染） */
+  async refresh() { await this.controller.refresh(); }
+
+  async refreshAnnotations() {
+    await this.controller.refreshAnnotations();
+    // leaf tab 标题只在创建时求值，跟随当前笔记更新（eState.title 是官方刷新途径）
+    const file = this.app.workspace.getActiveFile();
+    if (file) this.leaf.setEphemeralState({ title: file.basename });
   }
 }

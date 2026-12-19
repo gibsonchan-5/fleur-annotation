@@ -45,9 +45,10 @@ for (const u of ['http://localhost:11434/v1', 'http://127.0.0.1:1234/v1', 'http:
 
 // ③ 非回环的 http 必须拒：明文传输会把密钥暴露在链路上
 assert(bad('http://api.deepseek.com/v1'), '③a 拒绝非回环 http');
-assert(bad('http://192.168.1.7:11434/v1'), '③b 拒绝局域网 http');
+assert(bad('http://192.0.2.10:11434/v1'), '③b 拒绝局域网 http');
 assert(bad('http://localhost.evil.com/v1'), '③c 拒绝伪装成 localhost 的外域');
 assert(bad('http://evil.localhost.attacker.com/v1'), '③d 拒绝含 localhost 子串的外域');
+assert(bad('http://127.0.0.1.evil.com/v1'), '③e 拒绝伪装成 127 回环段的外域');
 
 // ④ 非 http(s) 协议
 assert(bad('javascript:alert(1)'), '④a 拒绝 javascript:');

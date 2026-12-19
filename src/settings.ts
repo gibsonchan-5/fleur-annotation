@@ -12,6 +12,7 @@ import {
   ANNOTATION_DEFAULT_BASE_LIMIT,
 } from './ai-prompts';
 import type { PromptPresetKey } from './ai-prompts';
+import { DEFAULT_ANNOTATIONS_DATA_DIR } from './store';
 
 /** 独立生词本词条（dictSyncWordbook = false 时写入 settings.wordbook；与 fleur-pdf / fleur-epub 同构） */
 export interface WordbookItem {
@@ -586,24 +587,6 @@ export class FleurSettingTab extends PluginSettingTab {
         }));
     }
 
-    // ── 独立生词本跨设备同步（与 FleurDict 同步互不相干：只管本插件的独立词库） ──
-    new Setting(containerEl)
-      .setName('独立生词本跨设备同步')
-      .setDesc(
-        '开启后，独立生词本双向同步到 Vault 内 FleurAnnotation/data/wordbook.json，可被 Remotely Save / iCloud 等同步到其他设备（增删改全同步，删除走墓碑不会复活；data.json 保留作本机回退）。' +
-          '需在每台设备上分别开启；仅「生词本与 FleurDict 同步」关闭（独立词库）时有意义。',
-      )
-      .addToggle(toggle => toggle
-        .setValue(this.plugin.settings.wordbookSync ?? false)
-        .onChange(async (value) => {
-          this.plugin.settings.wordbookSync = value;
-          await this.plugin.saveSettings();
-          if (value) {
-            const changed = await this.plugin.wordbookSync.pullAndMerge('local-change');
-            if (changed) this.plugin.app.workspace.trigger('fleur-annotation:wordbook-changed');
-          }
-        }));
-
     // 笔记导出
     new Setting(containerEl).setHeading().setName('笔记导出');
 
@@ -642,28 +625,78 @@ export class FleurSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         }));
 
-    // 跨设备同步
+    // ── 同步设置（移动端 / 桌面端）──
+    new Setting(containerEl).setHeading().setName('同步设置');
+
+    let syncDirSetting: Setting | null = null;
     new Setting(containerEl)
-      .setName('跨设备同步批注数据')
-      .setDesc('开启后批注数据写入 Vault 内普通目录（而非 .obsidian 隐藏目录），可随 iCloud、Obsidian Sync、Remotely Save 等同步器在桌面端与移动端之间同步；内置合并写与删除墓碑机制，两端同时改动不会互相覆盖丢数据。开关关闭时数据仍存配置目录，行为与旧版一致。')
+      .setName('移动端与桌面端批注同步')
+      .setDesc(
+        '开启后，批注、高亮与 AI 批注数据写入 Vault 内普通目录（而非 .obsidian 隐藏目录），随 iCloud、Obsidian Sync、Remotely Save 等同步器在桌面端与移动端之间双向同步；' +
+          '内置合并写、修改时刻后写者胜与删除墓碑，两端同时改动不会互相覆盖丢数据。' +
+          '同步时机：打开笔记、每次批注落盘、检测到同步副本变更，回到前台时也会刷新，也可用下方「立即同步」或命令面板「立即同步批注」。' +
+          '需在每台设备上分别开启；关闭时会把同步目录中的最新数据并回本机，Vault 内副本保留不动。',
+      )
       .addToggle(toggle => toggle
         .setValue(this.plugin.settings.syncAnnotationsToVault ?? false)
         .onChange(async (value) => {
-          this.plugin.settings.syncAnnotationsToVault = value;
-          await this.plugin.saveSettings();
-          syncDirSetting.settingEl.toggleClass('fleur-setting-disabled', !value);
+          await this.plugin.setAnnotationSyncEnabled(value);
+          syncDirSetting?.settingEl.toggleClass('fleur-setting-disabled', !value);
+        }))
+      .addButton(button => button
+        .setButtonText('立即同步')
+        .setTooltip('从 Vault 同步目录重读当前笔记的批注并刷新侧边栏 / 气泡（不发起网络请求）')
+        .onClick(async () => {
+          await this.plugin.syncAnnotationsNow(false);
         }));
-    const syncDirSetting = new Setting(containerEl)
+
+    syncDirSetting = new Setting(containerEl)
       .setName('批注数据目录')
-      .setDesc('同步模式下批注数据在 Vault 内的存放目录。默认放在批注导出文件夹 FleurAnnotation 下的 data 子目录（与 FleurEpub 的目录结构同款），不另建顶层文件夹。改动后立即生效，旧目录中的数据启动时自动并入新目录。')
-      .addText(text => text
-        .setPlaceholder('FleurAnnotation/data')
-        .setValue(this.plugin.settings.annotationsDataDir ?? 'FleurAnnotation/data')
-        .onChange(async (value) => {
-          this.plugin.settings.annotationsDataDir = value.trim();
-          await this.plugin.saveSettings();
-        }));
+      .setDesc(
+        '同步模式下批注数据在 Vault 内的存放目录。默认 FleurAnnotation/data（与 FleurEpub 的 FleurEpub/data 结构同款），' +
+          '仅支持 Vault 内相对路径；修改后立即把旧目录中的数据合并迁入新目录（并集合并，不覆盖另一端已同步的数据），空值或非法路径回落默认目录。',
+      )
+      .addText(text => {
+        text
+          .setPlaceholder(DEFAULT_ANNOTATIONS_DATA_DIR)
+          .setValue(this.plugin.settings.annotationsDataDir ?? DEFAULT_ANNOTATIONS_DATA_DIR);
+        const applyDir = async () => {
+          const next = await this.plugin.setAnnotationsDataDir(text.getValue());
+          text.setValue(next);
+        };
+        text.inputEl.addEventListener('blur', () => { void applyDir(); });
+        text.inputEl.addEventListener('keydown', (e: KeyboardEvent) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            text.inputEl.blur();
+          }
+        });
+      });
     syncDirSetting.settingEl.toggleClass('fleur-setting-disabled', !(this.plugin.settings.syncAnnotationsToVault ?? false));
+
+    // 独立生词本跨设备同步（与 FleurDict 同步互不相干：只管本插件的独立词库）
+    new Setting(containerEl)
+      .setName('独立生词本跨设备同步')
+      .setDesc(
+        '开启后，独立生词本双向同步到 Vault 内 FleurAnnotation/data/wordbook.json，可被 Remotely Save / iCloud 等同步到其他设备（增删改全同步，删除走墓碑不会复活；data.json 保留作本机回退）。' +
+          '需在每台设备上分别开启；仅「生词本与 FleurDict 同步」关闭（独立词库）时有意义。',
+      )
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.settings.wordbookSync ?? false)
+        .onChange(async (value) => {
+          this.plugin.settings.wordbookSync = value;
+          await this.plugin.saveSettings();
+          if (value) {
+            // 首次开启即迁移：把本机 data.json 里的存量词条合并进 vault 文件
+            const changed = await this.plugin.wordbookSync.pullAndMerge('local-change');
+            if (changed) this.plugin.app.workspace.trigger('fleur-annotation:wordbook-changed');
+          }
+        }));
+
+    containerEl.createEl('p', {
+      text: '提示：跨设备同步由你已有的同步工具完成，插件本身不发起网络请求；请确保每台设备都开启同步开关，并让同步工具覆盖 Vault 内的同步目录。',
+      cls: 'setting-item-description',
+    });
 
     // 菜单设置
     new Setting(containerEl).setHeading().setName('菜单设置');

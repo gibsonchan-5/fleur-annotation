@@ -8,7 +8,8 @@ import { AIChatPanel } from './ai-chat-modal';
 import { getFleurDictBridge, isDictWord, type FleurDictBridge } from './dict-bridge';
 import { StandaloneDictPopup } from './standalone-dict';
 import { showSelectionMenu, lucideIcon, type SelectionMenuEntry } from './selection-menu';
-import { wrapSelection, appendToSelection, findAndReplace, findNthIndex, wrapSegmented, unwrapSegmentedHighlight, getBodyStartOffset, getReadingModeSelection, getReadingModeOccurrence, isInReadingMode, isInLivePreview, stripMarkdown, escapeRegex, normalizeText } from './editor';
+import { wrapSelection, appendToSelection, findAndReplace, findNthVisibleIndex, findNthIndexOutsideComments, countVisibleOccurrences, getCommentSpans, overlapsComment, sameVisibleText, wrapSegmented, unwrapSegmentedHighlight, wrapInsideHighlight, normalizeNestedHighlights, getBodyStartOffset, getReadingModeSelection, getReadingModeOccurrence, getReadingModeAnchor, occurrenceFromReadingAnchor, isOccurrenceHighlighted, unwrapHighlightAtOccurrence, isInReadingMode, isInLivePreview, stripMarkdown, toSingleLine, escapeRegex, normalizeText } from './editor';
+import type { ReadingSelectionAnchor } from './editor';
 
 /** 气泡注入的节流间隔（ms）：连续 DOM 变更下最多这么频繁地注入一次 */
 const INJECT_THROTTLE_MS = 300;
@@ -254,6 +255,10 @@ export class MarkdownPatcher {
 
   /** 保存最近一次选中的文本（用于右键菜单） */
   private lastSelection: string | null = null;
+  /** 最近一次阅读模式选区的渲染块锚点：把 occurrence 换算回原文里真正的那一段 */
+  private lastReadingAnchor: ReadingSelectionAnchor | null = null;
+  /** 锚点对应的选区文本：只对同一段选区生效，避免 AI 面板写回时被后来的选区带跑 */
+  private lastReadingAnchorText: string | null = null;
 
   /** 移动端选区工具条：selectionchange 监听与稳定判定定时器 */
   private boundSelectionChange: (() => void) | null = null;
@@ -432,7 +437,15 @@ export class MarkdownPatcher {
         const existingId = markEl.dataset.fleurAnnotation;
         if (existingId) {
           const ann = annotations.find(a => a.id === existingId);
-          if (ann) ensureBubble(markEl, ann);
+          if (ann) {
+            ensureBubble(markEl, ann);
+          } else {
+            // 批注已删除：旧 id 不再有效，清掉 id 与气泡，避免「批注没了图标还在」
+            const next = markEl.nextElementSibling;
+            if (next && next.classList.contains('fleur-annotation-bubble')) next.remove();
+            delete markEl.dataset.fleurAnnotation;
+            markEl.removeClass('fleur-annotation-mark');
+          }
           return;
         }
 
@@ -568,13 +581,15 @@ export class MarkdownPatcher {
       this.hideMobileSelectionBar();
       return;
     }
-    if (anchorEl.closest('.fleur-ai-panel, .fleur-sidebar, .modal, .menu')) {
+    if (anchorEl.closest('.fleur-ai-panel, .fleur-sidebar, .fleur-ann-drawer, .fleur-ann-fab, .modal, .menu')) {
       this.hideMobileSelectionBar();
       return;
     }
     this.mSelSnapshot = text;
     // 快照时选区一定存活，此时推断同文本第几处（阅读模式）；点按钮时选区可能已塌缩，不能延后推断
     this.mSelOccurrence = getReadingModeOccurrence(text);
+    this.lastReadingAnchor = getReadingModeAnchor();
+    this.lastReadingAnchorText = text;
     // 防闪烁：工具条已在显示（selectionchange 连发）→ 仅刷新快照，不拆建
     if (this.mSelBar) return;
     this.showMobileSelectionBar();
@@ -709,6 +724,9 @@ export class MarkdownPatcher {
 
     // 右键时选区仍在 DOM 上，立即推断是同文本的第几处出现（供高亮/划线/批注定位到正确的那一处）
     const occurrence = getReadingModeOccurrence(selection);
+    // 同时取渲染块锚点：懒渲染会让整页文本流缺段，落笔前用它换算准确的 occurrence
+    this.lastReadingAnchor = getReadingModeAnchor();
+    this.lastReadingAnchorText = selection;
 
     // 自绘菜单（图标渲染不依赖 Obsidian 原生 Menu，见 selection-menu.ts）
     const entries: SelectionMenuEntry[] = [
@@ -747,10 +765,14 @@ export class MarkdownPatcher {
     const selection = getReadingModeSelection();
     if (selection && selection.trim().length > 0) {
       this.lastSelection = selection;
-
+      // 同一时刻取渲染块锚点（此刻选区还活着）：写作时用它认出原文里真正的那一段
+      this.lastReadingAnchor = getReadingModeAnchor();
+      this.lastReadingAnchorText = selection;
     } else {
       // 选区已取消：清空缓存，避免右键时误操作上一次的旧选区
       this.lastSelection = null;
+      this.lastReadingAnchor = null;
+      this.lastReadingAnchorText = null;
     }
   }
 
@@ -991,7 +1013,7 @@ export class MarkdownPatcher {
   /** 移动端点击路由：命中 fleur 标注元素 → 弹动作卡 */
   private onMobileTap(e: MouseEvent, target: HTMLElement) {
     // 插件自身 UI / 弹窗 / 菜单内的点击不放行
-    if (target.closest('.fleur-mselbar, .fleur-ann-mcard, .fleur-ai-mobile, .fleur-annotation-tooltip, .modal-container, .menu, .suggestion-container')) return;
+    if (target.closest('.fleur-mselbar, .fleur-ann-mcard, .fleur-ann-fab, .fleur-ann-drawer, .fleur-ann-drawer-backdrop, .fleur-ai-mobile, .fleur-annotation-tooltip, .modal-container, .menu, .suggestion-container')) return;
     // 正在选段（长按拖手柄）时不干预
     const sel = document.getSelection();
     if (sel && !sel.isCollapsed) return;
@@ -1146,20 +1168,35 @@ export class MarkdownPatcher {
    * （弹「未能在原文中定位所选文本」）。正文内不存在第 N 处时，钳到最后一处。
    */
   private clampOccurrenceToBody(content: string, selection: string, occurrence: number): number {
+    // 阅读模式的渲染块锚点优先：懒渲染下 DOM 文本流可能缺前面已渲染过的段落，
+    // occurrence 会从 0 起（历史回归场景：结尾段高亮曾写进开头导语段）。
+    // 锚点能认出原文里的那一段时，直接用它的 occurrence；认不出再走下面的钳制。
+    const anchorMatches = this.lastReadingAnchor && this.lastReadingAnchorText === selection;
+    const anchored = anchorMatches
+      ? occurrenceFromReadingAnchor(content, this.lastReadingAnchor, selection)
+      : null;
+    if (anchored !== null) occurrence = anchored;
+
     const body = content.slice(getBodyStartOffset(content));
-    const count = (haystack: string, needle: string): number => {
-      if (!needle) return 0;
-      let n = 0;
-      let i = haystack.indexOf(needle);
-      while (i !== -1) {
-        n++;
-        i = haystack.indexOf(needle, i + 1);
-      }
-      return n;
-    };
-    let total = count(body, selection);
-    if (total === 0) total = count(body, normalizeText(selection));
-    if (total === 0) return occurrence; // 正文中不存在（如选中的是属性面板文本）：维持原行为
+    // 只数可见处：注释里的同文本不可见，算进来会把落点推到错误的位置
+    let total = countVisibleOccurrences(body, selection);
+    if (total === 0) total = countVisibleOccurrences(body, normalizeText(selection));
+    if (total === 0) {
+      // 正文里确实没有（例如选中的是属性面板文本）：维持原行为
+      const count = (haystack: string, needle: string): number => {
+        if (!needle) return 0;
+        let n = 0;
+        let i = haystack.indexOf(needle);
+        while (i !== -1) {
+          n++;
+          i = haystack.indexOf(needle, i + 1);
+        }
+        return n;
+      };
+      total = count(body, selection);
+      if (total === 0) total = count(body, normalizeText(selection));
+      if (total === 0) return occurrence;
+    }
     return Math.min(occurrence, total - 1);
   }
 
@@ -1172,7 +1209,7 @@ export class MarkdownPatcher {
     if (content) {
       // 跳过 frontmatter：description 复述导语时避免行号定位到 YAML
       const bodyStart = getBodyStartOffset(content);
-      const idx = findNthIndex(content, selection, occurrence + 1, bodyStart);
+      const idx = findNthVisibleIndex(content, selection, occurrence + 1, bodyStart);
       if (idx >= 0) {
         return content.slice(0, idx).split('\n').length - 1;
       }
@@ -1216,16 +1253,15 @@ export class MarkdownPatcher {
 
     let content: string | null = null;
     if (inReadingMode) {
-      content = await this.plugin.app.vault.read(file);
-
-
+      // 先把旧版写坏的内嵌形态修成合法分段（==A==词==%% c %%B== → ==A==%% %%==词==%% c %%==B==）
+      content = normalizeNestedHighlights(await this.plugin.app.vault.read(file));
 
       // 防重复包裹：用户所选的那一处出现若已被 == 包裹则跳过文件修改
       // （仅检查正文；按已包裹数量与 occurrence 比较，避免选中后一处时被前处的包裹误判）
       occurrence = this.clampOccurrenceToBody(content, selection, occurrence);
-      const bodyStart = getBodyStartOffset(content);
-      const wrappedMatches = content.slice(bodyStart).match(new RegExp(`==\\s*${escapeRegex(selection.trim())}\\s*==`, 'g'));
-      const alreadyWrapped = !!wrappedMatches && wrappedMatches.length > occurrence;
+      // 只在可见区间里判断：注释里的 ==同文本== 不渲染，不能算作已有高亮。
+      // 按「所选那一处」判断（不是按前面已有几处）：高亮不一定从正文第一处开始。
+      const alreadyWrapped = isOccurrenceHighlighted(content, selection, occurrence);
       if (alreadyWrapped) {
         // 已有同文本的高亮记录时不再新增一条：否则侧边栏出现重复条目，
         // 删掉一条另一条还挂在同一对 == 上（真机表现为「删除后高亮还在」）
@@ -1251,8 +1287,17 @@ export class MarkdownPatcher {
       // 跨段落选区：每段分别包裹 ==，因为 Obsidian ==高亮== 不能跨段落；
       // 跨 ** / ~~ 边界的选区把未配对标记留在 == 之外，避免畸形嵌套无法渲染
       const wrapHighlight = (origMatched: string) => wrapSegmented(origMatched, seg => `==${seg}==`);
-      const updated = findAndReplace(content, selection, wrapHighlight, occurrence);
+      // 选区落在已有 ==整段高亮== 内部时，先把外层拆成合法段落再包内层，
+      // 否则 ==A ==词== B== 会因内核拒绝 ==== 而整段解析失败（高亮消失）
+      const updated = wrapInsideHighlight(content, selection, occurrence, wrapHighlight)
+        ?? findAndReplace(content, selection, wrapHighlight, occurrence);
 
+      // 保险：只允许增删不可见标记。可见正文若变化，说明标记落进了 %%…%% 注释内部
+      // （会提前闭合注释、让批注正文泄漏成笔记正文）——宁可不写，也不污染笔记
+      if (updated && !sameVisibleText(content, updated)) {
+        new Notice('FleurAnnotation：定位异常，已取消写入（笔记未改动）');
+        return;
+      }
 
       if (updated) {
 
@@ -1351,16 +1396,31 @@ export class MarkdownPatcher {
   }
 
   private async saveComment(selection: string, comment: string, editor: Editor | null, inReadingMode: boolean, occurrence = 0, commentMd?: string) {
+    // 单行契约：弹窗 textarea 允许回车/粘贴换行，而文件内 %%…%% 标记不能跨行
+    // （Obsidian 内联注释不跨行，跨行时标记渲染成字面量、注释泄漏成正文）
+    comment = toSingleLine(comment);
     const file = this.plugin.app.workspace.getActiveFile();
     if (!file) return;
 
     let content: string | null = null;
     if (inReadingMode) {
-      content = await this.plugin.app.vault.read(file);
+      // 先把旧版写坏的内嵌形态修成合法分段，避免在畸形结构上继续叠加包裹
+      content = normalizeNestedHighlights(await this.plugin.app.vault.read(file));
       // 批注 = 高亮 + 内联注释：==文本==%% 批注 %%；跨段落拆分，跨 ** / ~~ 边界时未配对标记留在包裹外
       occurrence = this.clampOccurrenceToBody(content, selection, occurrence);
       const wrapComment = (origMatched: string) => wrapSegmented(origMatched, seg => `==${seg}==%% ${comment} %%`);
-      const updated = findAndReplace(content, selection, wrapComment, occurrence);
+      // 选区落在已有 ==整段高亮== 内部（真机：整段高亮后对其中某个字词写入 AI 批注）：
+      // 直接把 ==词==%%…%% 塞进外层会产出 ==A ==词==%%…%% B==，
+      // 内核拒绝 ==== 且定界符贴空白 ⇒ 整段高亮消失、词也没有 <mark>（没有气泡）。
+      // 先把外层拆成「左段 / 词 / 右段」三段合法包裹（空注释分隔），词单独成 mark。
+      const updated = wrapInsideHighlight(content, selection, occurrence, wrapComment)
+        ?? findAndReplace(content, selection, wrapComment, occurrence);
+
+      // 保险：只允许增删不可见标记；可见正文变化 = 标记落进了注释内部，拒绝写入
+      if (updated && !sameVisibleText(content, updated)) {
+        new Notice('FleurAnnotation：定位异常，已取消写入（笔记未改动）');
+        return;
+      }
       if (updated) {
         await this.plugin.app.vault.modify(file, updated);
         // 刷新视图，保持在阅读模式。仅在视图当前就是阅读模式时强制重载；
@@ -1917,13 +1977,8 @@ export class MarkdownPatcher {
     try {
       if (!selection) return 0;
       const before = editor.getRange({ line: 0, ch: 0 }, editor.getCursor('from'));
-      let count = 0;
-      let idx = before.indexOf(selection);
-      while (idx !== -1) {
-        count++;
-        idx = before.indexOf(selection, idx + 1);
-      }
-      return count;
+      // 注释里的同文本不可见：数可见处，与阅读模式口径一致
+      return countVisibleOccurrences(before, selection);
     } catch {
       return 0;
     }
@@ -2038,9 +2093,10 @@ export class MarkdownPatcher {
       return false;
     }
 
-    // 展示用原始 Markdown（commentMd）；文件内 %%…%% 标记用剥离后的单行纯文本（comment）
+    // 展示用原始 Markdown（commentMd）；文件内 %%…%% 标记用剥离后的单行纯文本（comment）。
+    // 单行 + 剔除 %%：AI 回复若自带 %%，会在注释内部提前闭合标记（后半截泄漏成正文）
     const md = (aiContent || '').trim();
-    const comment = stripMarkdown(aiContent || '').trim();
+    const comment = toSingleLine(stripMarkdown(aiContent || ''));
     if (!comment) {
       new Notice('AI 内容为空，无法写入批注');
       return false;
@@ -2065,10 +2121,23 @@ export class MarkdownPatcher {
 
     if (ann) {
       // 更新现有批注：文件内的旧 %%…%% 标记替换为新的
-      const content = await this.plugin.app.vault.read(file);
+      const rawContent = await this.plugin.app.vault.read(file);
+      // 旧版写坏的内嵌形态先修正（==A==词==%% c %%B== → ==A==%% %%==词==%% c %%==B==）
+      const content = normalizeNestedHighlights(rawContent);
       let updated = content;
 
-      if (ann.comment) {
+      if (!this.isTextWrapped(content, ann.text, ann.occurrence ?? 0)) {
+        // 选中文本当前没有任何 == 包裹（旧版嵌套写坏、或包裹后来被删）：
+        // 只追加 %% 标记的话侧边栏有批注、原文却没有 <mark>，气泡永远不出现。
+        // 先补包裹，并清掉因此变得多余的旧批注标记
+        const base = ann.comment
+          ? content.split(`%% ${ann.comment} %%`).join('').split(`%%${ann.comment}%%`).join('')
+          : content;
+        const wrapFn = (m: string) => `==${m}==%% ${comment} %%`;
+        const wrapped = wrapInsideHighlight(base, ann.text, ann.occurrence ?? 0, wrapFn)
+          ?? findAndReplace(base, ann.text, wrapFn, ann.occurrence ?? 0);
+        if (wrapped !== null) updated = wrapped;
+      } else if (ann.comment) {
         const markers = [`%% ${ann.comment} %%`, `%%${ann.comment}%%`];
         for (const m of markers) {
           if (updated.includes(m)) {
@@ -2087,7 +2156,13 @@ export class MarkdownPatcher {
         updated = appended ?? content;
       }
 
-      if (updated !== content) {
+      if (updated !== content && !sameVisibleText(content, updated)) {
+        // 同上的保险：可见正文变化 = 标记落进了注释内部，拒绝写入
+        new Notice('FleurAnnotation：定位异常，已取消写入（笔记未改动）');
+        return false;
+      }
+
+      if (updated !== rawContent) {
         await this.plugin.app.vault.modify(file, updated);
       }
 
@@ -2106,6 +2181,12 @@ export class MarkdownPatcher {
     // 否则重复字词的 ==包裹== 会落到全文第一处，用户所选处无高亮无气泡
     await this.saveComment(selectedText, comment, null, true, occurrence, md);
     return true;
+  }
+
+  /** 正文里该处文本是否真的处在某个 ==…== 包裹内（不能只做字面匹配：旧畸形形态里 ==词== 字面存在，词其实在两对定界符之间） */
+  private isTextWrapped(content: string, text: string, occurrence = 0): boolean {
+    if (!(text || '').trim()) return false;
+    return wrapInsideHighlight(content, text, occurrence, (m) => `==${m}==`) !== null;
   }
 
   /** 在原文（或其包裹标记）后追加 %% 批注 %% 标记，找不到原文返回 null；occurrence 定位同文本的第几处出现 */
@@ -2135,7 +2216,7 @@ export class MarkdownPatcher {
     candidates.push({ anchor: text, offset: text.length });
 
     for (const c of candidates) {
-      const idx = findNthIndex(content, c.anchor, occurrence + 1, searchFrom);
+      const idx = findNthVisibleIndex(content, c.anchor, occurrence + 1, searchFrom);
       if (idx !== -1) {
         const insertPos = idx + c.offset;
         return content.substring(0, insertPos) + marker + content.substring(insertPos);
@@ -2169,6 +2250,11 @@ export class MarkdownPatcher {
     const view = this.getActiveView();
     const occurrence = (annotation as any).occurrence ?? 0;
     let removedFromDoc = false;
+    // 同文档其他存活标注的文本：解包整段高亮时保留它们自己的 ==包裹==（段内子批注），
+    // 否则删掉外层整段会把子批注的 mark 一起吃掉，留下没有落点的孤儿气泡
+    const protectedTexts = data.annotations
+      .filter(a => a.id !== annotation.id && !a.deletedAt)
+      .map(a => a.text || '');
 
     // 分流按视图模式：阅读模式（view.getMode() === 'preview'）下 editor 实例虽存在但休眠，
     // editor.setValue 只改源码、阅读视图不重渲染（真机上表现为提示已删除而高亮仍在）——
@@ -2176,21 +2262,21 @@ export class MarkdownPatcher {
     const inPreview = view?.getMode() === 'preview';
     if (view?.editor && !inPreview) {
       const editor = view.editor;
-      const content = editor.getValue();
-      const updated = this.tryUnwrap(content, annotation, occurrence);
+      const content = normalizeNestedHighlights(editor.getValue());
+      const updated = this.tryUnwrap(content, annotation, occurrence, protectedTexts);
       if (updated !== content) {
         editor.setValue(updated);
         removedFromDoc = true;
       }
     } else {
-      const content = await this.plugin.app.vault.read(file);
-      const updated = this.tryUnwrap(content, annotation, occurrence);
+      const content = normalizeNestedHighlights(await this.plugin.app.vault.read(file));
+      const updated = this.tryUnwrap(content, annotation, occurrence, protectedTexts);
       if (updated !== content) {
         removedFromDoc = true;
         await this.plugin.app.vault.modify(file, updated);
         const leaves = this.plugin.app.workspace.getLeavesOfType('markdown');
         const leaf = leaves.find(l => (l.view as any)?.file?.path === file.path);
-        leaf?.setViewState({
+        await leaf?.setViewState({
           type: 'markdown',
           state: { file: file.path, mode: 'preview' }
         });
@@ -2206,42 +2292,104 @@ export class MarkdownPatcher {
   }
 
   /** 尝试移除标注包裹，带多级回退；occurrence 用于同文本多处标注的定位（0-based） */
-  private tryUnwrap(content: string, annotation: { type: string; text: string; color?: string; comment?: string }, occurrence = 0): string {
+  private tryUnwrap(
+    content: string,
+    annotation: { type: string; text: string; color?: string; comment?: string },
+    occurrence = 0,
+    protectedTexts: string[] = []
+  ): string {
+    const raw = this.tryUnwrapRaw(content, annotation, occurrence, protectedTexts);
+    if (raw === content) return content;
+    // 删除「整段高亮里的字词标注」后，外层会留下 ==左段==%% %%字词==右段== 的断面。
+    // 把断面重新合成一对 ==左段字词右段==，恢复整段高亮（不留空洞、不留分隔标记）
+    return this.mergeSplitHighlight(raw, annotation.text);
+  }
+
+  /**
+   * 修复段内子标注删除后的断面：==左==%% %%目标==右== → ==左目标右==。
+   * 只认「空注释分隔符紧贴目标文本」的形态（创建端拆段时写入的就是它），其余原样返回。
+   */
+  private mergeSplitHighlight(content: string, targetText: string): string {
+    if (!targetText) return content;
+    const t = this.escapeRegex(targetText);
+    // 目标被删掉包裹后成为裸文本，按它两侧残留的分隔形态反向合并回一对 ==…==
+    const patterns: Array<[RegExp, (m: RegExpExecArray) => string]> = [
+      // 两侧都还在，目标原本是段内高亮：==左==%% %%目标%% %%==右==
+      [new RegExp(`==([^=\\n]+?)==%% %%${t}%% %%==([^=\\n]+?)==`), (m) => `==${m[1]}${targetText}${m[2]}==`],
+      // 两侧都还在，目标原本是批注（批注标记已一并删除）：==左==%% %%目标==右==
+      [new RegExp(`==([^=\\n]+?)==%% %%${t}==([^=\\n]+?)==`), (m) => `==${m[1]}${targetText}${m[2]}==`],
+      // 目标落在整段末尾：==左==%% %%目标
+      [new RegExp(`==([^=\\n]+?)==%% %%${t}(?!%% %%==)`), (m) => `==${m[1]}${targetText}==`],
+      // 目标落在整段开头，其后还留着分隔：目标%% %%==右==
+      [new RegExp(`${t}%% %%==([^=\\n]+?)==`), (m) => `==${targetText}${m[1]}==`],
+    ];
+    for (const [re, build] of patterns) {
+      const m = re.exec(content);
+      if (m) return content.slice(0, m.index) + build(m) + content.slice(m.index + m[0].length);
+    }
+    return content;
+  }
+
+  private tryUnwrapRaw(
+    content: string,
+    annotation: { type: string; text: string; color?: string; comment?: string },
+    occurrence = 0,
+    protectedTexts: string[] = []
+  ): string {
     const result = this.buildUnwrapRegex(content, annotation, annotation.text, occurrence);
     if (result !== null && result !== content) return result;
 
-    // 回退 1：精确字符串移除（第 occurrence 处）
+    // 回退 1：精确字符串移除（第 occurrence 处，跳过注释内部）
+    // 带整条批注内容的模式天然唯一：occurrence 落空时按首处重试，避免退化成只删 %%批注%%
     const patterns = this.getDeletePatterns(annotation);
     for (const p of patterns) {
-      const idx = findNthIndex(content, p, occurrence + 1);
+      let idx = findNthIndexOutsideComments(content, p, occurrence + 1);
+      if (idx === -1 && annotation.comment && p.includes(annotation.comment)) {
+        idx = findNthIndexOutsideComments(content, p, 1);
+      }
       if (idx !== -1) {
         const replacement = p.startsWith('==') && p.endsWith('%%') ? annotation.text : '';
         return content.substring(0, idx) + replacement + content.substring(idx + p.length);
       }
     }
 
-    // 回退 2：只移除 %% 批注 %%
+    // 回退 2：只移除 %% 批注 %% —— 必须连同紧邻的 ==文本== 一起解包，
+    // 否则留下孤儿高亮（用户视角：「批注没了，高亮还在」）
     if (annotation.comment) {
       const commentMarkers = [`%% ${annotation.comment} %%`, `%%${annotation.comment}%%`];
       for (const m of commentMarkers) {
-        if (content.includes(m)) return content.replace(m, '');
+        const idx = content.indexOf(m);
+        if (idx === -1) continue;
+        const wrap = `==${annotation.text}==`;
+        if (idx >= wrap.length && content.slice(idx - wrap.length, idx) === wrap) {
+          return content.slice(0, idx - wrap.length) + annotation.text + content.slice(idx + m.length);
+        }
+        return content.replace(m, '');
       }
     }
 
-    // 回退 3：移除标注文本本身（最后的兜底，第 occurrence 处）
-    const textIdx = findNthIndex(content, annotation.text, occurrence + 1);
+    // 回退 3：移除标注文本本身（最后的兜底，第 occurrence 处，跳过注释内部）
+    // 文本恰好被 == 包裹时只拆定界符、保留可见正文，避免留下连续的 ====
+    const textIdx = findNthIndexOutsideComments(content, annotation.text, occurrence + 1);
     if (textIdx !== -1) {
-      return content.substring(0, textIdx) + content.substring(textIdx + annotation.text.length);
+      const before = content.slice(0, textIdx);
+      const after = content.slice(textIdx + annotation.text.length);
+      if (before.endsWith('==') && after.startsWith('==')) {
+        return before.slice(0, -2) + annotation.text + after.slice(2);
+      }
+      return before + after;
     }
 
     // 回退 4：源文件含 **bold** 等 Markdown 标记，annotation.text 是纯文本
     // 扫描所有 ==...== 段，剥离内联 Markdown 后与 annotation.text 比较（第 occurrence 个相等段）
     if (annotation.type === 'highlight') {
       const stripped = this.stripInlineMarkdown(annotation.text);
+      const spans = getCommentSpans(content);
       const regex = /==([^=]+)==/g;
       let match: RegExpExecArray | null;
       let seen = 0;
       while ((match = regex.exec(content)) !== null) {
+        if (overlapsComment(spans, match.index, match.index + match[0].length)) continue;
         const inner = match[1];
         if (this.stripInlineMarkdown(inner) === stripped) {
           if (seen === occurrence) {
@@ -2255,23 +2403,28 @@ export class MarkdownPatcher {
     // 回退 5：与创建端同源的解包——把标注文本在「剥离标记后的纯文本视图」里映射回原文区域，
     // 吃掉区域内成对的 == 定界符（覆盖跨段落、跨 ** 边界被拆成多个 ==段== 的历史形态）
     if (annotation.type === 'highlight') {
-      const seg = unwrapSegmentedHighlight(content, annotation.text, occurrence);
+      const seg = unwrapSegmentedHighlight(content, annotation.text, occurrence, protectedTexts);
       if (seg !== null) return seg;
     }
 
     return content;
   }
 
-  /** 全局正则的第 nth（0-based）处替换；匹配次数不足返回 null */
+  /** 全局正则的第 nth（0-based）处替换；匹配次数不足返回 null。锚点起点落在注释内部的跳过 */
   private replaceNth(content: string, regex: RegExp, nth: number, replacer: (m: RegExpExecArray) => string): string | null {
+    const spans = getCommentSpans(content);
+    const startsInside = (pos: number) => spans.some(([s, e]) => pos >= s && pos < e);
     regex.lastIndex = 0;
     let count = 0;
     let m: RegExpExecArray | null;
     while ((m = regex.exec(content)) !== null) {
-      if (count === nth) {
-        return content.substring(0, m.index) + replacer(m) + content.substring(m.index + m[0].length);
+      if (!startsInside(m.index)) {
+        if (count === nth) {
+          return content.substring(0, m.index) + replacer(m) + content.substring(m.index + m[0].length);
+        }
+        count++;
       }
-      count++;
+      if (m[0].length === 0) regex.lastIndex++; // 防空匹配死循环
     }
     return null;
   }
@@ -2316,7 +2469,7 @@ export class MarkdownPatcher {
 
     // 回退：精确匹配（处理特殊情况）
     const exactWrapped = `${wrappedPrefix}${annotationText}${wrappedSuffix}`;
-    const idx = findNthIndex(content, exactWrapped, occurrence + 1);
+    const idx = findNthIndexOutsideComments(content, exactWrapped, occurrence + 1);
     if (idx !== -1) {
       return content.substring(0, idx) + annotationText + content.substring(idx + exactWrapped.length);
     }
@@ -2326,6 +2479,10 @@ export class MarkdownPatcher {
   /** 用模糊空白匹配构建正则，移除高亮/划线/批注包裹（第 occurrence 处） */
   private buildUnwrapRegex(content: string, annotation: { type: string; text: string; color?: string; comment?: string }, _plainText: string, occurrence = 0): string | null {
     if (annotation.type === 'highlight') {
+      // 位置优先：只拆「所选那一处」外层的那对 ==…==。高亮不一定从正文第一处开始，
+      // 按「第 N 对」数会找不到目标，最后退化成删掉裸文字（句子少词）
+      const at = unwrapHighlightAtOccurrence(content, annotation.text, occurrence);
+      if (at !== null) return at;
       return this.unwrapFuzzy(content, '==', '==', annotation.text, occurrence);
     }
 
@@ -2338,13 +2495,13 @@ export class MarkdownPatcher {
       if (r1 !== null) return r1;
       // 回退：精确匹配（裸 <u>）
       const exactWrapped1 = `<u>${annotation.text}</u>`;
-      const idx1 = findNthIndex(content, exactWrapped1, occurrence + 1);
+      const idx1 = findNthIndexOutsideComments(content, exactWrapped1, occurrence + 1);
       if (idx1 !== -1) {
         return content.substring(0, idx1) + annotation.text + content.substring(idx1 + exactWrapped1.length);
       }
       // 回退：精确匹配（带 style）
       const exactWrapped2 = `<u style="color:${annotation.color || '#E8590C'}">${annotation.text}</u>`;
-      const idx2 = findNthIndex(content, exactWrapped2, occurrence + 1);
+      const idx2 = findNthIndexOutsideComments(content, exactWrapped2, occurrence + 1);
       if (idx2 !== -1) {
         return content.substring(0, idx2) + annotation.text + content.substring(idx2 + exactWrapped2.length);
       }
@@ -2356,22 +2513,28 @@ export class MarkdownPatcher {
 
       if (fuzzyComment) {
         const fuzzyText = this.makeFuzzyPattern(annotation.text).replace(/\\s\+/g, '[\\s\\u00a0]*');
-        // 带高亮的批注：==文本==%% 批注 %%（第 occurrence 处）
+        // 带高亮的批注：==文本==%% 批注 %%。
+        // occurrence 是「裸文本在全文中的序号」，而这里整条批注内容已写进正则 → 全文本来最多一处；
+        // 取第 occurrence 个必然落空（实测 occurrence=3 而只有 1 个匹配），失败后按首处重试。
         const regex1 = new RegExp(`==(${fuzzyText})==%%[\\s\\u00a0]*${fuzzyComment}[\\s\\u00a0]*%%`, 'g');
-        const r1 = this.replaceNth(content, regex1, occurrence, (m) => m[1]);
+        const r1 = this.replaceNth(content, regex1, occurrence, (m) => m[1])
+          ?? this.replaceNth(content, regex1, 0, (m) => m[1]);
         if (r1 !== null) return r1;
-        // 不带高亮的批注：文本%% 批注 %%
+        // 不带高亮的批注：文本%% 批注 %%（同样在落空时按首处重试）
         const regex2 = new RegExp(`(${fuzzyText})%%[\\s\\u00a0]*${fuzzyComment}[\\s\\u00a0]*%%`, 'g');
-        const r2 = this.replaceNth(content, regex2, occurrence, (m) => m[1]);
+        const r2 = this.replaceNth(content, regex2, occurrence, (m) => m[1])
+          ?? this.replaceNth(content, regex2, 0, (m) => m[1]);
         if (r2 !== null) return r2;
-        // 回退：精确匹配（第 occurrence 处）
+        // 回退：精确匹配（先按 occurrence，落空再按首处）
         const exact1 = `==${annotation.text}==%% ${annotation.comment} %%`;
-        const idx1 = findNthIndex(content, exact1, occurrence + 1);
+        let idx1 = findNthIndexOutsideComments(content, exact1, occurrence + 1);
+        if (idx1 === -1) idx1 = content.indexOf(exact1);
         if (idx1 !== -1) {
           return content.substring(0, idx1) + annotation.text + content.substring(idx1 + exact1.length);
         }
         const exact2 = `${annotation.text}%% ${annotation.comment} %%`;
-        const idx2 = findNthIndex(content, exact2, occurrence + 1);
+        let idx2 = findNthIndexOutsideComments(content, exact2, occurrence + 1);
+        if (idx2 === -1) idx2 = content.indexOf(exact2);
         if (idx2 !== -1) {
           return content.substring(0, idx2) + annotation.text + content.substring(idx2 + exact2.length);
         }

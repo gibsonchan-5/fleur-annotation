@@ -69,7 +69,7 @@ function assert(cond: boolean, name: string) {
 	}
 }
 
-const { AnnotationStore, mergeAnnotations } = await import('../src/store');
+const { AnnotationStore, mergeAnnotations, normalizeAnnotationsDataDir } = await import('../src/store');
 
 const NOTE = '示例/示例资料/示例专项/“示例材料汇总”.md';
 const mkAnn = (id: string, over: Partial<any> = {}) => ({
@@ -273,6 +273,102 @@ console.log('\n═══ 7. 旧同步目录迁移（FleurAnnotation 数据 → F
 	settings.annotationsDataDir = 'FleurAnnotation/data';
 	await proto.migrateOldSyncDir.call({ settings, app, store } as any);
 	assert(true, '旧目录不存在时迁移幂等返回（不抛错）');
+}
+
+console.log('\n═══ 8. 同步目录规范与目录迁移（migrateFromDir）═══');
+{
+	// 目录规范化：空 / 越界 / 隐藏配置目录回落默认；斜杠归一
+	assert(normalizeAnnotationsDataDir('') === 'FleurAnnotation/data', '空目录回落默认目录');
+	assert(normalizeAnnotationsDataDir('../outside') === 'FleurAnnotation/data', '越界 .. 路径回落默认目录');
+	assert(normalizeAnnotationsDataDir('.obsidian/plugins/fleur-annotation/data') === 'FleurAnnotation/data', '指向隐藏配置目录回落默认目录');
+	assert(normalizeAnnotationsDataDir('/FleurAnnotation//custom/') === 'FleurAnnotation/custom', '多余斜杠归一 + 去首尾斜杠');
+
+	const adapter = new MemAdapter();
+	const app = makeApp(adapter);
+	const settings = { syncAnnotationsToVault: true, annotationsDataDir: 'FleurAnnotation/data' };
+	const store = new AnnotationStore(app, 'fleur-annotation', () => settings);
+
+	// 旧目录有 A(旧版本) + B；新目录已有 A(更新版本)
+	const OLD_DIR = 'FleurAnnotation/old-data';
+	await adapter.write(
+		normalizePath(`${OLD_DIR}/${NOTE}.json`),
+		JSON.stringify({ fileId: NOTE, annotations: [mkAnn('A'), mkAnn('B')] }),
+	);
+	await store.save({ fileId: NOTE, annotations: [mkAnn('A', { comment: '新版本', updatedAt: 9999999999999 })] });
+
+	const moved = await store.migrateFromDir(OLD_DIR, { removeOld: true });
+	const merged = await store.load(NOTE);
+	const byId = new Map(merged.annotations.map((a: any) => [a.id, a]));
+	assert(byId.size === 2 && byId.get('A')?.comment === '新版本' && !!byId.get('B'), '旧目录并入当前目录：并集 + 同 id 保留 updatedAt 较新者');
+	assert(moved === 2, `返回并入条目数（实际 ${moved}）`);
+	assert(!adapter.files.has(normalizePath(`${OLD_DIR}/${NOTE}.json`)), 'removeOld=true 时旧目录文件已移除');
+	assert(adapter.files.has(normalizePath(`FleurAnnotation/data/${NOTE}.json`)), '合并结果落在当前同步目录');
+
+	// 关闭同步：Vault 同步目录数据并回本机配置目录，Vault 内副本保留
+	settings.syncAnnotationsToVault = false;
+	const back = await store.migrateFromDir('FleurAnnotation/data', { removeOld: false });
+	const local = await store.load(NOTE);
+	assert(local.annotations.length === 2 && back === 2, '关闭同步：同步目录数据并回本机配置目录');
+	assert(adapter.files.has(normalizePath(`FleurAnnotation/data/${NOTE}.json`)), '并回本机后 Vault 内同步副本保留不动');
+
+	// 伪造 fileId 的 sidecar：拒绝越界路径（不写到 Vault 外 / 配置目录），文件保留待人工检查
+	settings.syncAnnotationsToVault = true;
+	const BAD_DIR = 'FleurAnnotation/bad-data';
+	await adapter.write(
+		normalizePath(`${BAD_DIR}/${NOTE}.json`),
+		JSON.stringify({ fileId: '../../outside', annotations: [mkAnn('EVIL')] }),
+	);
+	const movedBad = await store.migrateFromDir(BAD_DIR, { removeOld: true });
+	assert(movedBad === 0, '越界 fileId 不并入、不计数');
+	assert(![...adapter.files.keys()].some((k) => k.includes('outside')), '不会写出越界路径');
+	assert(adapter.files.has(normalizePath(`${BAD_DIR}/${NOTE}.json`)), '可疑旧文件保留待人工检查');
+}
+
+console.log('\n═══ 9. 开关 / 改目录即时迁移（移动端与桌面端批注同步）═══');
+{
+	const adapter = new MemAdapter();
+	const app = makeApp(adapter);
+	const settings: any = {
+		syncAnnotationsToVault: false,
+		annotationsDataDir: 'FleurAnnotation/data',
+		annotationsSyncMigrated: false,
+	};
+	const store = new AnnotationStore(app, 'fleur-annotation', () => settings);
+	// 关闭状态下本机配置目录里已有旧批注
+	await store.addAnnotation(NOTE, mkAnn('A'));
+
+	const { default: main } = await import('../src/main');
+	const fake: any = Object.assign(Object.create(main.prototype), {
+		settings,
+		app,
+		store,
+		saveSettings: async () => {},
+		refreshSidebar: () => {},
+		patcher: { forceInject: async () => {} },
+	});
+
+	await fake.setAnnotationSyncEnabled(true);
+	const synced = await store.load(NOTE);
+	assert(synced.annotations.some((a: any) => a.id === 'A'), '开启同步立即把本机存量批注并入同步目录（无需重启）');
+	assert(adapter.files.has(normalizePath(`FleurAnnotation/data/${NOTE}.json`)), '同步模式下写入 Vault 可见目录');
+	assert(settings.annotationsSyncMigrated === true, '迁移标记置位');
+
+	// 开启期间新增 B，随后关闭同步：B 必须并回本机配置目录，不能在本机「消失」
+	await store.addAnnotation(NOTE, mkAnn('B'));
+	await fake.setAnnotationSyncEnabled(false);
+	const local = await store.load(NOTE);
+	const ids = local.annotations.map((a: any) => a.id).sort();
+	assert(JSON.stringify(ids) === JSON.stringify(['A', 'B']), `关闭同步后本机仍可见全部批注（实际 ${ids}）`);
+	assert(adapter.files.has(normalizePath(`FleurAnnotation/data/${NOTE}.json`)), '关闭同步后 Vault 内副本保留不动');
+
+	// 再次开启 + 修改同步目录：旧目录数据应立即并入新目录
+	await fake.setAnnotationSyncEnabled(true);
+	const nextDir = await fake.setAnnotationsDataDir('FleurAnnotation/custom-sync');
+	const migrated = await store.load(NOTE);
+	assert(nextDir === 'FleurAnnotation/custom-sync', '目录规范化返回生效目录');
+	assert(migrated.annotations.length === 2, '修改同步目录后数据自动并入新目录');
+	assert(adapter.files.has(normalizePath(`FleurAnnotation/custom-sync/${NOTE}.json`)), '新目录出现 sidecar');
+	assert(!adapter.files.has(normalizePath(`FleurAnnotation/data/${NOTE}.json`)), '旧同步目录文件已迁走');
 }
 
 console.log(`\n═══════ 结果：${passed} 通过，${failures.length} 失败 ═══════`);

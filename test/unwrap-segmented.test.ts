@@ -1,4 +1,4 @@
-// 分段高亮的解包回归测试 —— 2026-10-12 真机故障第二症状「删除后高亮还在」
+// 分段高亮的解包回归测试（「删除后高亮还在」回归场景）
 //
 // 旧删除端把正文切成若干 ==段==，只把各段文本拼起来与标注文本比较；创建端跨 ** 边界时
 // 会把 **“** 这类标记留在段与段之间，拼接结果对不上标注文本 → 解包失败 → == 留在正文里。
@@ -45,7 +45,7 @@ assert(unwrapSegmentedHighlight(v1, '“先试点、再推广、勤复盘、稳�
 const zwsp = '前\u200B==中段\u200B文字==后';
 assert(unwrapSegmentedHighlight(zwsp, '中段\u200B文字', 0) === '前\u200B中段\u200B文字后', '⑥ 零宽空格容忍');
 
-// ⑦ 往返：创建端写出的形态必须能被删除端还原回剪藏原文（真机「加了再删」路径）
+// ⑦ 往返：创建端写出的形态必须能被删除端还原回剪藏原文（「加了再删」路径）
 const created = findAndReplace(clip, '示例纪要提出坚持“先试点、再推广、勤复盘、稳推进”',
   (m) => wrapSegmented(m, seg => `==${seg}==`))!;
 assert(created === '**问：**==示例纪要提出坚持**“**先试点、再推广、勤复盘、稳推进**”**==，是否可视为示例原则？应如何理解？',
@@ -53,7 +53,7 @@ assert(created === '**问：**==示例纪要提出坚持**“**先试点、再�
 assert(unwrapSegmentedHighlight(created, '示例纪要提出坚持“先试点、再推广、勤复盘、稳推进”', 0) === clip,
   '⑦b 新建形态往返还原');
 
-// ⑦c 引号选区的往返（真机截图 1 那一次操作）
+// ⑦c 引号选区的往返
 const created2 = findAndReplace(clip, '“先试点、再推广、勤复盘、稳推进”',
   (m) => wrapSegmented(m, seg => `==${seg}==`))!;
 assert(unwrapSegmentedHighlight(created2, '“先试点、再推广、勤复盘、稳推进”', 0) === clip,

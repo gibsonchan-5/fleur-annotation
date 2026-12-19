@@ -1,8 +1,9 @@
 // 主入口
 import { Plugin, WorkspaceLeaf, TFile, TFolder, TAbstractFile, Notice, MarkdownView, Menu, Modal, App, Platform, normalizePath } from 'obsidian';
 import { SidebarView, VIEW_TYPE_FLEUR_NOTE } from './sidebar';
+import { MobileAnnotationPanel } from './mobile-sidebar';
 import { MarkdownPatcher } from './patcher';
-import { AnnotationStore, CORRUPT_BACKUP_RE } from './store';
+import { AnnotationStore, CORRUPT_BACKUP_RE, normalizeAnnotationsDataDir } from './store';
 import type { MarkdownAnnotationData } from './types';
 import { FleurSettings, DEFAULT_SETTINGS, FleurSettingTab, LEGACY_DEFAULT_SYSTEM_PROMPT } from './settings';
 import {
@@ -36,6 +37,12 @@ export default class FleurAnnotationPlugin extends Plugin {
 
   /** 独立生词本跨设备同步（wordbookSync 开关，默认关；详见 wordbook-sync.ts） */
   wordbookSync = new WordbookSync(this.app, this);
+
+  /** 移动端批注侧边栏（自绘抽屉 + 悬浮入口；仅 Platform.isMobile 下创建） */
+  mobilePanel: MobileAnnotationPanel | null = null;
+
+  /** 外部同步到达（同步目录 sidecar 变更 / 回到前台）后的刷新防抖计时器 */
+  private syncRefreshTimer: number | null = null;
 
   /** 当前实际生效的密钥后端（system=钥匙串，vault=data.json 明文）。 */
   get secretBackend(): SecretBackend {
@@ -123,6 +130,12 @@ export default class FleurAnnotationPlugin extends Plugin {
       return new SidebarView(leaf, this);
     });
 
+    // 移动端：自绘批注侧边栏（悬浮入口 + 右侧抽屉）。桌面端不创建，零影响
+    if (Platform.isMobile) {
+      this.mobilePanel = new MobileAnnotationPanel(this);
+      this.mobilePanel.mount();
+    }
+
     this.addRibbonIcon('feather', 'FleurAnnotation', () => {
       this.activateSidebar();
     });
@@ -131,6 +144,13 @@ export default class FleurAnnotationPlugin extends Plugin {
       id: 'open-sidebar',
       name: '打开批注侧边栏',
       callback: () => this.activateSidebar()
+    });
+
+    // 手动同步：立即从 Vault 同步目录重读当前笔记批注并刷新侧边栏/气泡（移动端与桌面端共用）
+    this.addCommand({
+      id: 'sync-annotations',
+      name: '立即同步批注（移动端 / 桌面端）',
+      callback: () => { void this.syncAnnotationsNow(false); }
     });
 
     // 只读同步诊断：报告当前笔记两种模式下 sidecar 的落点、存在性与批注数
@@ -191,12 +211,145 @@ export default class FleurAnnotationPlugin extends Plugin {
       })
     );
 
+    // 跨设备同步：同步器把另一端的 sidecar 拉到本机时，自动刷新当前笔记的侧边栏与气泡
+    const onSyncFileChanged = (file: TAbstractFile) => {
+      if (file instanceof TFile && this.isAnnotationSyncFile(file.path)) this.scheduleSyncRefresh();
+    };
+    this.registerEvent(this.app.vault.on('modify', onSyncFileChanged));
+    this.registerEvent(this.app.vault.on('create', onSyncFileChanged));
+    // 移动端从其他 App 切回 Obsidian、桌面端窗口重新聚焦时补一次刷新（同步器可能刚拉完数据）
+    this.registerDomEvent(window, 'focus', () => {
+      if (this.settings.syncAnnotationsToVault) this.scheduleSyncRefresh();
+    });
+    this.registerDomEvent(document, 'visibilitychange', () => {
+      if (document.visibilityState === 'visible' && this.settings.syncAnnotationsToVault) this.scheduleSyncRefresh();
+    });
+
     // 默认打开侧边栏（移动端侧边栏会占满整屏，不自动打开，避免启动即被覆盖）
     this.app.workspace.onLayoutReady(() => {
       if (!Platform.isMobile) this.activateSidebar();
+      else void this.mobilePanel?.updateFab();
       void this.migrateToVaultDir();
       void this.migrateOldSyncDir();
     });
+  }
+
+  /**
+   * 同步设置：开启 / 关闭「移动端与桌面端批注同步」。
+   * - 开启：立即把本机配置目录里的存量批注并入 Vault 同步目录（并集合并、可重复执行），
+   *   随后刷新当前笔记 UI，无需重启 Obsidian；
+   * - 关闭：先把 Vault 同步目录里的最新批注并回本机配置目录，保证本机不会「看不到
+   *   开同步期间新增的批注」；Vault 内已同步的副本保留不动，之后新批注只写本机配置目录。
+   */
+  async setAnnotationSyncEnabled(enabled: boolean): Promise<void> {
+    const was = !!this.settings.syncAnnotationsToVault;
+    if (was === enabled) return;
+    this.settings.syncAnnotationsToVault = enabled;
+    await this.saveSettings();
+
+    if (enabled) {
+      // 强制补迁一次：上次开启后又关闭期间本机可能新增了批注，不能只靠一次性迁移标记
+      await this.migrateToVaultDir(true);
+      await this.migrateOldSyncDir();
+      new Notice('已开启移动端与桌面端批注同步：批注将写入 Vault 同步目录，随同步工具跨设备流转', 3500);
+    } else {
+      const dir = normalizeAnnotationsDataDir(this.settings.annotationsDataDir);
+      try {
+        const moved = await this.store.migrateFromDir(dir, { removeOld: false });
+        new Notice(
+          moved > 0
+            ? `已关闭批注同步：已将同步目录中的 ${moved} 条数据并回本机，Vault 内副本保留不动`
+            : '已关闭批注同步：后续批注仅保存在本机，Vault 内副本保留不动',
+          3000,
+        );
+      } catch (e) {
+        console.error('FleurAnnotation: 关闭同步时并回本机数据失败', e);
+      }
+    }
+    this.refreshSidebar();
+    void this.patcher?.forceInject();
+  }
+
+  /**
+   * 修改同步数据目录（Vault 内相对路径）。同步开启时把旧目录里的 sidecar 合并迁移到
+   * 新目录（并集 + 墓碑，不覆盖新目录里已有的另一端数据），然后刷新当前笔记 UI。
+   * 返回最终生效的规范化目录（非法路径回落默认目录）。
+   */
+  async setAnnotationsDataDir(raw: string): Promise<string> {
+    const prev = normalizeAnnotationsDataDir(this.settings.annotationsDataDir);
+    const next = normalizeAnnotationsDataDir(raw);
+    if (next === prev) {
+      this.settings.annotationsDataDir = next;
+      await this.saveSettings();
+      return next;
+    }
+    const wasSync = !!this.settings.syncAnnotationsToVault;
+    this.settings.annotationsDataDir = next;
+    await this.saveSettings();
+
+    if (wasSync) {
+      try {
+        const moved = await this.store.migrateFromDir(prev, { removeOld: true });
+        if (moved > 0) new Notice(`已将同步目录数据迁移到 ${next}（${moved} 条）`, 3000);
+      } catch (e) {
+        console.error('FleurAnnotation: 同步目录迁移失败', e);
+      }
+      this.refreshSidebar();
+      void this.patcher?.forceInject();
+    }
+    return next;
+  }
+
+  /**
+   * 手动 / 定时同步入口：重读当前笔记在同步目录中的最新批注并刷新侧边栏、移动端抽屉与气泡。
+   * 数据本身直接以 Vault 内同步目录为落点，所以「同步」= 刷新读取 + 触发待迁数据迁移，
+   * 不发起任何网络请求。同步关闭时静默返回（非静默调用给一次提示）。
+   */
+  async syncAnnotationsNow(silent = false): Promise<void> {
+    if (!this.settings.syncAnnotationsToVault) {
+      if (!silent) new Notice('未开启移动端与桌面端批注同步：请在「设置 → FleurAnnotation → 同步设置」中开启', 3500);
+      return;
+    }
+    await this.migrateToVaultDir();
+    await this.migrateOldSyncDir();
+    const file = this.app.workspace.getActiveFile();
+    let count = -1;
+    if (file && file.extension === 'md') {
+      try {
+        const data = await this.store.load(file.path);
+        count = data.annotations.length;
+      } catch { /* 读取失败保持 -1，仅刷新 UI */ }
+    }
+    this.refreshSidebar();
+    await this.patcher?.forceInject();
+    if (!silent) {
+      new Notice(
+        count >= 0 ? `批注同步完成（${file?.basename}）：当前 ${count} 条批注` : '批注同步完成：请打开一篇 Markdown 笔记查看批注',
+        3000,
+      );
+    }
+  }
+
+  /** 该路径是否是当前同步目录下的批注 sidecar（过滤 wordbook 与损坏备份） */
+  private isAnnotationSyncFile(path: string): boolean {
+    if (!this.settings.syncAnnotationsToVault) return false;
+    const dir = normalizeAnnotationsDataDir(this.settings.annotationsDataDir);
+    const p = normalizePath(path);
+    if (!p.startsWith(dir + '/')) return false;
+    if (!p.endsWith('.json') || CORRUPT_BACKUP_RE.test(p)) return false;
+    return p !== `${dir}/wordbook.json`;
+  }
+
+  /** 外部同步到达后的防抖刷新（同步器一次可能连续触发多个文件事件） */
+  private scheduleSyncRefresh(): void {
+    if (this.syncRefreshTimer !== null) window.clearTimeout(this.syncRefreshTimer);
+    this.syncRefreshTimer = window.setTimeout(() => {
+      this.syncRefreshTimer = null;
+      const file = this.app.workspace.getActiveFile();
+      if (!file || file.extension !== 'md') return;
+      this.refreshSidebar();
+      void this.patcher?.forceInject();
+    }, 400);
   }
 
   /**
@@ -209,68 +362,10 @@ export default class FleurAnnotationPlugin extends Plugin {
   private async migrateOldSyncDir(): Promise<void> {
     const OLD = 'FleurAnnotation 数据';
     if (!this.settings.syncAnnotationsToVault) return;
-    const dataDir = this.settings.annotationsDataDir?.trim() || 'FleurAnnotation/data';
+    const dataDir = normalizeAnnotationsDataDir(this.settings.annotationsDataDir);
     if (dataDir === OLD) return;
-    const adapter = this.app.vault.adapter;
-    const oldDir = normalizePath(OLD);
     try {
-      if (!(await adapter.exists(oldDir))) return;
-      // 递归收集旧目录全部 .json（跳过损坏备份）
-      const files: string[] = [];
-      const queue = [oldDir];
-      while (queue.length) {
-        const dir = queue.shift()!;
-        const listing = await adapter.list(dir);
-        for (const f of listing.files ?? []) {
-          if (f.endsWith('.json') && !CORRUPT_BACKUP_RE.test(f)) files.push(f);
-        }
-        queue.push(...(listing.folders ?? []));
-      }
-      let moved = 0;
-      for (const f of files) {
-        // 旧目录内路径即镜像的笔记路径：去前缀与 .json 后缀还原 fileId
-        const fileId = f.slice(oldDir.length + 1, -'.json'.length);
-        let legacy: MarkdownAnnotationData | null = null;
-        try {
-          legacy = JSON.parse(await adapter.read(f)) as MarkdownAnnotationData;
-        } catch {
-          continue; // 损坏文件不迁移不删除，保守保留
-        }
-        const data = await this.store.load(fileId);
-        const ids = new Set(data.annotations.map(a => a.id));
-        for (const a of legacy.annotations ?? []) {
-          if (!ids.has(a.id)) {
-            data.annotations.push(a);
-            ids.add(a.id);
-            moved++;
-          }
-        }
-        const rids = new Set((data.aiResults ?? []).map(r => r.id));
-        for (const r of legacy.aiResults ?? []) {
-          if (!rids.has(r.id)) {
-            (data.aiResults ??= []).push(r);
-            rids.add(r.id);
-            moved++;
-          }
-        }
-        await this.store.save(data);
-        await adapter.remove(f);
-      }
-      // 从深到浅清理旧目录的空目录（非空即中止，保守）
-      const dirs: string[] = [];
-      const dq = [oldDir];
-      while (dq.length) {
-        const dir = dq.shift()!;
-        const listing = await adapter.list(dir);
-        dq.push(...(listing.folders ?? []));
-        dirs.push(dir);
-      }
-      for (const dir of dirs.reverse()) {
-        try {
-          const l = await adapter.list(dir);
-          if ((l.files?.length ?? 0) === 0 && (l.folders?.length ?? 0) === 0) await adapter.remove(dir);
-        } catch { /* 下次启动再试 */ }
-      }
+      const moved = await this.store.migrateFromDir(OLD, { removeOld: true });
       if (moved > 0) new Notice(`FleurAnnotation：已迁移 ${moved} 条批注到 ${dataDir}`);
     } catch (e) {
       console.error('FleurAnnotation: 旧同步目录迁移失败', e);
@@ -278,41 +373,17 @@ export default class FleurAnnotationPlugin extends Plugin {
   }
 
   /**
-   * 开启「跨设备同步批注数据」后的一次性迁移：把配置目录里的存量 sidecar
-   * （hash 文件名）搬进 Vault 同步目录（真实路径镜像），按 fileId 对齐、并集合并。
-   * 幂等：以 settings.annotationsSyncMigrated 为标记，新文件已存在时合并语义天然安全。
+   * 开启「移动端与桌面端批注同步」时的迁移：把配置目录里的存量 sidecar
+   * （hash 文件名）并入 Vault 同步目录（真实路径镜像），按 fileId 对齐、并集合并。
+   * 幂等：新文件已存在时合并语义天然安全；force=true 时即使迁移标记已置位也补迁一次
+   * （覆盖「关闭同步期间本机新增批注 → 再次开启」的场景）。
    * 旧文件保留不删——回滚到关闭开关时数据仍在。
    */
-  private async migrateToVaultDir(): Promise<void> {
-    if (!this.settings.syncAnnotationsToVault || this.settings.annotationsSyncMigrated) return;
+  private async migrateToVaultDir(force = false): Promise<void> {
+    if (!this.settings.syncAnnotationsToVault) return;
+    if (this.settings.annotationsSyncMigrated && !force) return;
     try {
-      const sidecars = await this.store.listLegacySidecars();
-      let moved = 0;
-      for (const { fileId } of sidecars) {
-        const data = await this.store.load(fileId);
-        // load 走的是新目录（同步模式已开启）；旧文件里的存量数据并集合并进去
-        const legacy = await this.store.legacyData(fileId);
-        if (!legacy) continue;
-        const before = data.annotations.length + (data.aiResults?.length ?? 0);
-        const ids = new Set(data.annotations.map(a => a.id));
-        for (const a of legacy.annotations ?? []) {
-          if (!ids.has(a.id)) {
-            data.annotations.push(a);
-            ids.add(a.id);
-            moved++;
-          }
-        }
-        const rids = new Set((data.aiResults ?? []).map(r => r.id));
-        for (const r of legacy.aiResults ?? []) {
-          if (!rids.has(r.id)) {
-            (data.aiResults ??= []).push(r);
-            rids.add(r.id);
-            moved++;
-          }
-        }
-        const after = data.annotations.length + (data.aiResults?.length ?? 0);
-        if (after > before || before === 0) await this.store.save(data);
-      }
+      const moved = await this.store.migrateFromDir(this.store.baseDir(), { removeOld: false });
       this.settings.annotationsSyncMigrated = true;
       await this.saveSettings();
       if (moved > 0) new Notice(`FleurAnnotation：已迁移 ${moved} 条批注到同步目录`);
@@ -355,6 +426,12 @@ export default class FleurAnnotationPlugin extends Plugin {
   }
 
   onunload() {
+    if (this.syncRefreshTimer !== null) {
+      window.clearTimeout(this.syncRefreshTimer);
+      this.syncRefreshTimer = null;
+    }
+    this.mobilePanel?.destroy();
+    this.mobilePanel = null;
     this.patcher?.uninstall();
   }
 
@@ -378,9 +455,17 @@ export default class FleurAnnotationPlugin extends Plugin {
 
     // 数据目录改名迁移（v1.3.5）：旧默认「FleurAnnotation 数据」→「FleurAnnotation/data」，
     // 数据与批注导出笔记共用 FleurAnnotation 文件夹（FleurEpub 同款结构），根目录不再多一个顶层条目
-    if (this.settings.syncAnnotationsToVault && this.settings.annotationsDataDir === 'FleurAnnotation 数据') {
-      this.settings.annotationsDataDir = DEFAULT_SETTINGS.annotationsDataDir;
-      await this.saveSettings();
+    if (this.settings.syncAnnotationsToVault) {
+      if (this.settings.annotationsDataDir === 'FleurAnnotation 数据') {
+        this.settings.annotationsDataDir = DEFAULT_SETTINGS.annotationsDataDir;
+        await this.saveSettings();
+      } else if (this.settings.annotationsDataDir !== undefined) {
+        const normalized = normalizeAnnotationsDataDir(this.settings.annotationsDataDir);
+        if (normalized !== this.settings.annotationsDataDir) {
+          this.settings.annotationsDataDir = normalized;
+          await this.saveSettings();
+        }
+      }
     }
 
     // API Key 存入系统钥匙串（按主机分桶）；磁盘上若还留有明文，在这里迁走并清掉。
@@ -490,6 +575,11 @@ export default class FleurAnnotationPlugin extends Plugin {
   }
 
   async activateSidebar() {
+    // 移动端：打开自绘批注抽屉（不依赖 Obsidian 原生右栏；ribbon / 命令面板 / 悬浮入口同此入口）
+    if (Platform.isMobile && this.mobilePanel) {
+      this.mobilePanel.open();
+      return;
+    }
     const { workspace } = this.app;
     let leaf = workspace.getLeavesOfType(VIEW_TYPE_FLEUR_NOTE)[0];
 
@@ -513,6 +603,10 @@ export default class FleurAnnotationPlugin extends Plugin {
       if (view && typeof (view as any).refreshAnnotations === 'function') {
         (view as any).refreshAnnotations();
       }
+    }
+    if (this.mobilePanel) {
+      void this.mobilePanel.refreshAnnotations();
+      void this.mobilePanel.updateFab();
     }
   }
 

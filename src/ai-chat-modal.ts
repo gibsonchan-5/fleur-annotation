@@ -1,7 +1,7 @@
 import { MarkdownRenderer, Notice, Platform } from 'obsidian';
 import type FleurAnnotationPlugin from './main';
 import { AIService } from './ai-service';
-import { resolveSystemPrompt, resolveAskHint } from './ai-prompts';
+import { resolveSystemPrompt, resolveAskHint, buildTranslateDetailPrompt } from './ai-prompts';
 import { lucideIcon } from './selection-menu';
 
 export class AIChatPanel {
@@ -14,6 +14,8 @@ export class AIChatPanel {
   private chatHistory: { role: string; content: string }[] = [];
   private rawMarkdown = '';
   private initialSent = false;
+  /** 翻译模式下是否已请求过详解（只给一次入口，避免每条消息都挂按钮） */
+  private detailAsked = false;
   private lastResponseEl: HTMLElement | null = null;
   private lastActionsEl: HTMLElement | null = null;
 
@@ -351,6 +353,15 @@ export class AIChatPanel {
       setTimeout(() => label.setText(reset), 1500);
     };
 
+    // 翻译模式：译文已经给出，一键在同一会话里追加精讲（词汇 / 句法 / 可推敲的译法）
+    if (this.mode === 'translate' && !this.detailAsked) {
+      makeBtn('sparkles', 'AI 详解', (btn) => {
+        if (this.isStreaming) return;
+        btn.remove();
+        this.requestDetail();
+      });
+    }
+
     makeBtn('copy', '复制', (_btn, label) => {
       navigator.clipboard.writeText(getContent());
       flash(label, '已复制', '复制');
@@ -441,6 +452,22 @@ export class AIChatPanel {
     this.chatHistory.push({ role: 'user', content: text });
 
     await this.doStream();
+  }
+
+  /**
+   * 「AI 详解」：译文留在上一轮，同一会话切换成精讲提示词后继续流式输出。
+   * 翻译模式的系统提示词是「只给译文、不作解释」，不换掉会压住精讲请求。
+   */
+  private requestDetail() {
+    if (this.detailAsked) return;
+    this.detailAsked = true;
+    if (this.chatHistory[0]?.role === 'system') {
+      this.chatHistory[0].content = buildTranslateDetailPrompt(this.selectedText);
+    }
+    const ask = '请对原文做详细讲解：重点词汇、固定搭配与句法结构。';
+    this.addMessage('user', ask);
+    this.chatHistory.push({ role: 'user', content: ask });
+    void this.doStream();
   }
 
   private async doStream() {

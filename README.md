@@ -84,6 +84,17 @@ Compared to PDF annotation plugins, FleurAnnotation focuses specifically on Mark
 - Delete or edit annotations as needed
 - Export all annotations via the "Export Notes" button
 
+### Mobile / Desktop Annotation Sync
+
+Settings → FleurAnnotation → 同步设置 (Sync):
+
+- Turn on **移动端与桌面端批注同步**: annotation, highlight and AI-comment data is written to a visible vault folder (default `FleurAnnotation/data`, configurable), so the vault sync service you already use (Obsidian Sync, iCloud, Remotely Save, etc.) carries it between desktop and mobile. Enable the toggle on every device.
+- Saves are merged with what is already on disk (per-annotation newest edit wins, deletions use tombstones for 30 days), so annotations added or edited on both devices are kept instead of overwriting each other.
+- Changing the sync folder immediately merges existing data into the new folder.
+- Use the **立即同步** button or the command **立即同步批注（移动端 / 桌面端）** to refresh manually; sidecar changes from your sync tool and app focus changes refresh the sidebar automatically.
+- Turning sync off merges the synced copy back into this device's local data and leaves the vault copy untouched.
+- No network requests are made by this feature; it relies entirely on your own vault sync service.
+
 ## Configuration
 
 In Obsidian Settings → FleurAnnotation:
@@ -188,6 +199,16 @@ FleurAnnotation 是一个 Obsidian 插件，为 Markdown 文件提供智能阅�
 - 支持删除和编辑批注
 - 通过"导出笔记"按钮导出所有批注
 
+**移动端与桌面端同步**
+
+设置 → FleurAnnotation → 同步设置：
+
+- 开启「移动端与桌面端批注同步」后，批注、高亮与 AI 批注数据写入 Vault 内可见目录（默认 `FleurAnnotation/data`，可自定义），随你已有的同步工具（Obsidian Sync、iCloud、Remotely Save 等）在桌面端与移动端之间双向流转；每台设备都需分别开启。
+- 保存时与磁盘内容合并（同 id 按修改时刻后写者胜，删除走 30 天墓碑），两端同时新增/编辑不会互相覆盖丢数据。
+- 修改同步目录会立即把旧目录数据合并迁入新目录；点击「立即同步」或命令面板「立即同步批注（移动端 / 桌面端）」可手动刷新当前笔记的侧边栏与气泡；同步器带来副本变更或应用回到前台时也会自动刷新。
+- 关闭同步会把同步目录中的最新数据并回本机配置目录，Vault 内副本保留不动。
+- 本功能不发起任何网络请求，数据只随你选择的 Vault 同步工具流转。
+
 ### 配置说明
 
 在 Obsidian 设置 → FleurAnnotation 中：
@@ -205,7 +226,7 @@ FleurAnnotation 是一个 Obsidian 插件，为 Markdown 文件提供智能阅�
 
 - **你主动发起的 AI 请求。**「AI 解释」「AI 翻译」和侧边栏的「AI 批注」会把**你选中的那段文字**加上提示词，POST 到你在设置里填的 Base URL 对应的 OpenAI 兼容 `chat/completions` 接口，例如 `api.deepseek.com`、`api.openai.com`、`open.bigmodel.cn`、`api.moonshot.cn`、`dashscope.aliyuncs.com`（阿里千问）。不点 AI 就不会有任何外发，且只发送选中文本，不会上传整篇文档。
 - **你主动发起的词典查词。**选中单词/短语后点「查词 + 详解」会请求公开词典服务：有道（`dict.youdao.com` JSON API）与 Free Dictionary API（`api.dictionaryapi.dev`）。外发的只有被查询的单词本身，不会带上前后文或任何笔记内容。如果安装并启用了 FleurDict，查词会转交给 FleurDict 插件完成，其自身的网络行为以其仓库文档为准。
-- **可选的联网搜索。** 开启「联网搜索」且当前端点支持时，请求会要求服务商在服务端检索公开网页以回答时政等时效性问题：阿里百炼（千问，以及挂在百炼上的第三方模型，如 DeepSeek）带 `enable_search`，智谱带 `web_search` 工具项。不支持该字段的端点（DeepSeek 官方、OpenAI、Moonshot）不会多发任何字段。无论走哪家，都会在你的对应账单里额外产生每次调用的搜索费用。
+- **可选的联网搜索。** 开启「联网搜索」且当前端点支持时，请求会要求服务商在服务端检索公开网页以回答时效性问题：阿里百炼（千问，以及挂在百炼上的第三方模型，如 DeepSeek）带 `enable_search`，智谱带 `web_search` 工具项。不支持该字段的端点（DeepSeek 官方、OpenAI、Moonshot）不会多发任何字段。无论走哪家，都会在你的对应账单里额外产生每次调用的搜索费用。
 
 没有遥测、没有数据统计、没有广告、没有远程代码或资源加载、也没有自我更新机制。插件不会连接作者的任何服务器，读写范围不超出你的 vault。
 

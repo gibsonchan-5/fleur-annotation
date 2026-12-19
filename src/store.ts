@@ -23,6 +23,38 @@ const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** 损坏备份文件名：`<原名>.corrupt-<时间戳>` */
 export const CORRUPT_BACKUP_RE = /\.corrupt-\d+\.json$/;
 
+/** 同步模式默认数据目录（Vault 内相对路径） */
+export const DEFAULT_ANNOTATIONS_DATA_DIR = 'FleurAnnotation/data';
+
+/**
+ * 规范化用户填写的同步数据目录：统一斜杠、去首尾斜杠、折叠重复斜杠；
+ * 空值或越界路径（`..`、指向 .obsidian 配置目录）回落到默认目录，
+ * 防止同步数据被写到 Vault 之外或隐藏配置目录里导致另一端同步不到。
+ */
+export function normalizeAnnotationsDataDir(raw: string | undefined | null): string {
+	const cleaned = (raw ?? '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
+	if (!cleaned || cleaned === '.') return DEFAULT_ANNOTATIONS_DATA_DIR;
+	const parts = cleaned.split('/');
+	if (parts.some(p => p === '..' || p === '.')) return DEFAULT_ANNOTATIONS_DATA_DIR;
+	if (parts[0] === '.obsidian') return DEFAULT_ANNOTATIONS_DATA_DIR;
+	return normalizePath(cleaned);
+}
+
+/**
+ * 同步数据里的 fileId 来自外部同步的文件，不能无条件相信：
+ * 必须是 Vault 内相对路径，禁止绝对路径、盘符、`..` 与 `.obsidian` 隐藏配置目录，
+ * 防止伪造的 sidecar 借 migrateFromDir 写到 Vault 之外或覆盖配置目录。
+ */
+function isSafeAnnotationFileId(value: unknown): value is string {
+	if (typeof value !== 'string') return false;
+	const p = value.trim().replace(/\\/g, '/');
+	if (!p || p.startsWith('/') || /^[A-Za-z]:/.test(p)) return false;
+	const parts = p.split('/');
+	if (parts.some(seg => !seg || seg === '.' || seg === '..')) return false;
+	if (parts[0] === '.obsidian') return false;
+	return true;
+}
+
 function isMissingFileError(e: unknown): boolean {
 	const msg = e instanceof Error ? e.message : String(e);
 	return /ENOENT|no such file|not exist|404/i.test(msg);
@@ -137,8 +169,13 @@ export class AnnotationStore {
 		return `${this.app.vault.configDir}/plugins/${this.pluginId}/data`;
 	}
 
+	/** 当前生效的数据目录（Vault 内相对路径；配置目录模式返回 .obsidian 插件目录） */
+	syncDir(): string {
+		return normalizePath(this.dataDir());
+	}
+
 	/** 是否处于 Vault 同步模式（决定文件名形态：真实路径镜像 vs 哈希） */
-	private isVaultMode(): boolean {
+	isVaultMode(): boolean {
 		return !!this.syncSettings()?.syncAnnotationsToVault;
 	}
 
@@ -245,9 +282,10 @@ export class AnnotationStore {
 		};
 	}
 
-	async save(data: MarkdownAnnotationData): Promise<void> {
+	/** 保存（合并写）。返回是否真正落盘；损坏保护触发或写入失败时返回 false（调用方据此决定是否清理来源文件）。 */
+	async save(data: MarkdownAnnotationData): Promise<boolean> {
 		const filePath = this.getFilePath(data.fileId);
-		await this.queued(filePath, async () => {
+		return this.queued(filePath, async () => {
 			// 保存永远走「读磁盘全量 → 合并 → 写回」，不设「没人动过就短路」：
 			// load 返回的是活条目视图（墓碑已滤），短路直写会把另一端的墓碑覆盖丢失。
 			// sidecar 为 KB 级低频写，读盘代价可忽略（fleurEpub 需要短路是因分域大文件+高频进度写）。
@@ -268,17 +306,17 @@ export class AnnotationStore {
 						} catch (e) {
 							// 备份失败就绝不能覆盖
 							console.warn('FleurAnnotation: 备份损坏数据失败，本次放弃写入', backup, e);
-							return;
+							return false;
 						}
 						console.warn('FleurAnnotation: 批注数据文件损坏，本次未覆盖，已另存备份', filePath, '→', backup);
-						return;
+						return false;
 					}
 				} else {
 					data.annotations = mergeAnnotations(data.annotations, disk.annotations);
 					data.aiResults = mergeAIResults(data.aiResults, disk.aiResults);
 				}
 			}
-			await this.writeNow(filePath, JSON.stringify(data, null, 2));
+			return this.writeNow(filePath, JSON.stringify(data, null, 2));
 		});
 	}
 
@@ -490,6 +528,78 @@ export class AnnotationStore {
 		} catch {
 			return null;
 		}
+	}
+
+	/**
+	 * 把指定目录（旧的同步目录 / 旧配置目录 / 关闭同步后的 Vault 同步目录）里的
+	 * sidecar 全量并入当前数据目录：按 fileId 对齐走 store.save 的合并写
+	 * （并集 + LWW + 墓碑保留），因此不会覆盖当前目录里另一端已同步的新数据。
+	 * removeOld=true 时合并成功后删除旧文件并清理空目录（目录迁移/改名用）；
+	 * removeOld=false 时旧目录保留不动（开启同步时从配置目录补迁、关闭同步时并回本机）。
+	 *
+	 * @returns 并入的批注 + AI 结果条目总数（不含损坏/无法解析的文件）
+	 */
+	async migrateFromDir(oldDir: string, opts: { removeOld?: boolean } = {}): Promise<number> {
+		const adapter = this.app.vault.adapter;
+		const srcDirRaw = (oldDir ?? '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+		const srcDir = normalizePath(srcDirRaw);
+		const curDir = this.syncDir();
+		if (!srcDir || srcDir === '.' || srcDir === curDir) return 0;
+		if (srcDir.split('/').some(seg => seg === '..')) return 0;
+		try {
+			if (!(await adapter.exists(srcDir))) return 0;
+		} catch {
+			return 0;
+		}
+		const files = (await this.walkDir(srcDir))
+			.filter(f => f.endsWith('.json') && !CORRUPT_BACKUP_RE.test(f));
+		let moved = 0;
+		for (const f of files) {
+			let parsed: MarkdownAnnotationData | null = null;
+			try {
+				parsed = this.parseOrNull<MarkdownAnnotationData>(await adapter.read(f));
+			} catch { /* 读失败保留旧文件，下次再迁 */ }
+			if (!parsed) continue;
+			const rel = f.slice(srcDir.length + 1);
+			const relId = rel.endsWith('.json') ? rel.slice(0, -'.json'.length) : rel;
+			// 显式 fileId 存在但不安全（越界/隐藏目录）→ 整份跳过，绝不用路径回退绕过校验
+			const hasExplicitId = parsed.fileId !== undefined && parsed.fileId !== null && String(parsed.fileId).trim() !== '';
+			const fileId = hasExplicitId
+				? (isSafeAnnotationFileId(parsed.fileId) ? parsed.fileId.trim() : '')
+				: (isSafeAnnotationFileId(relId) ? relId : '');
+			if (!fileId) continue;
+			const annotations = Array.isArray(parsed.annotations) ? parsed.annotations : [];
+			const aiResults = Array.isArray(parsed.aiResults) ? parsed.aiResults : [];
+			if (annotations.length > 0 || aiResults.length > 0) {
+				// save 内部会与目标目录磁盘内容做并集合并（含墓碑与 LWW），幂等且不冲掉新数据
+				const ok = await this.save({ fileId, annotations, aiResults });
+				if (!ok) continue; // 目标损坏保护等导致未落盘：保留旧文件，下次再迁
+				moved += annotations.length + aiResults.length;
+			}
+			if (opts.removeOld) {
+				try { await adapter.remove(f); } catch { /* 下次再清 */ }
+			}
+		}
+		if (opts.removeOld) {
+			// 从深到浅清理空目录（非空即中止，保守）
+			const dirs: string[] = [];
+			try {
+				const queue = [srcDir];
+				while (queue.length) {
+					const dir = queue.shift()!;
+					const listing = await adapter.list(dir);
+					for (const d of listing.folders ?? []) queue.push(d);
+					dirs.push(dir);
+				}
+			} catch { /* 目录不存在等忽略 */ }
+			for (const dir of dirs.reverse()) {
+				try {
+					const l = await adapter.list(dir);
+					if ((l.files?.length ?? 0) === 0 && (l.folders?.length ?? 0) === 0) await adapter.remove(dir);
+				} catch { /* 下次启动再试 */ }
+			}
+		}
+		return moved;
 	}
 
 	/** 删除笔记时清理其 sidecar（同步目录与旧配置目录都尝试） */

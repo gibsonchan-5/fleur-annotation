@@ -1,7 +1,7 @@
 {
   "id": "fleur-annotation",
   "name": "FleurAnnotation",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "minAppVersion": "1.8.0",
   "description": "Highlight, underline and comment on Markdown, with AI explanations, translations and annotations.",
   "author": "gibsonchan5",

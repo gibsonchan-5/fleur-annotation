@@ -85,6 +85,9 @@ export class MarkdownRenderer {
 	static render(): Promise<void> {
 		return Promise.resolve();
 	}
+	static renderMarkdown(_md: string, _el: any, _path: string, _component: any): Promise<void> {
+		return Promise.resolve();
+	}
 }
 
 export function setIcon(_el: any, _icon: string) {}

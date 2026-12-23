@@ -17,7 +17,7 @@
     "highlight",
     "ai"
   ],
-  "author": "gibsonchan5",
+  "author": "gibsonchan-5",
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^20.11.0",
